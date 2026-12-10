@@ -6,7 +6,11 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, Optional, Tuple
 
 from MarioGridBot.CORE.config_loader import MarkovConfig
-from MarioGridBot.CORE.MARKOV.indicators import IncrementalATR, RollingEfficiencyRatio
+from MarioGridBot.CORE.MARKOV.indicators import (
+    IncrementalATR,
+    RollingEfficiencyRatio,
+    calc_atr_volatility_multiplier,
+)
 from MarioGridBot.CORE.MARKOV.regime_filter import (
     AdaptiveMarkovChain,
     FixedMarkovChain,
@@ -160,6 +164,13 @@ class MarkovSignalEngine:
         if self.cfg.confidence_sizing_enabled:
             raw_conf = abs(est_main.net_score_ratio) * est_main.persistence_ratio * self.cfg.confidence_scale
             conf_mult = max(self.cfg.min_size_multiplier, min(self.cfg.max_size_multiplier, raw_conf))
+        vol_mult = calc_atr_volatility_multiplier(
+            atr=atr,
+            close=candle.close,
+            target_atr_pct_ratio=self.cfg.target_atr_pct_ratio,
+            min_mult=self.cfg.vol_min_multiplier,
+            max_mult=self.cfg.vol_max_multiplier,
+        )
 
         return MarkovSignalEvent(
             symbol=sym,
@@ -173,4 +184,5 @@ class MarkovSignalEngine:
             entry_atr=atr,
             efficiency_ratio=er,
             diagnostics=diag,
+            volatility_multiplier=vol_mult,
         )

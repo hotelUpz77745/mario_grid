@@ -33,6 +33,7 @@ from MarioGridBacktest.DATA.trade_source import (
     DayTickBatch,
     ReadOnlyTradeRepository,
     date_to_utc_start_ms,
+    load_benchmark_4h_from_1m_cache,
     load_day_ticks_polars,
     load_specs_from_exchange_info_file,
 )
@@ -346,6 +347,68 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
         specs = load_specs_from_exchange_info_file(ds["specs_file"])
         for sym in symbols:
             self.assertTrue(specs.has_spec(sym), f"Missing spec for {sym}")
+
+        # Проверка реального барометра BTCUSDT на прогрев + тестовое окно (220d + 184d)
+        t_start = date_to_utc_start_ms("2026-06-08")
+        t_end = date_to_utc_start_ms("2026-12-08") + DAY_MS
+        btc_bars = load_benchmark_4h_from_1m_cache(ds["warmup_1m_dirs"], "BTCUSDT", t_start - 220 * DAY_MS, t_end)
+        btc_warm = [c for c in btc_bars if c.close_ts_ms <= t_start]
+        btc_test = [c for c in btc_bars if c.close_ts_ms > t_start]
+        self.assertGreaterEqual(len(btc_warm), 1000)
+        self.assertGreaterEqual(len(btc_test), 1000)
+
+    async def test_jit_vs_raw_parity_with_sentinel_and_portfolio_risk_guard(self) -> None:
+        """Доказывает $0.000000 паритет JIT vs RAW при включённых MarketSentinel(BTC) и PortfolioRiskGuard."""
+        runner = TickBacktestRunner(BT_DIR)
+        base_p = runner.build_passports(["markov_grid_arith_vpvr"])[0]
+        pr_on = dataclasses.replace(base_p.portfolio_risk, enabled=True, max_same_side_grids=1, dd_throttle_enabled=True, funding_guard_enabled=True)
+        ms_on = dataclasses.replace(base_p.market_sentinel, enabled=True, btc_sentiment_enabled=True, btc_ema_period=10)
+        passport = dataclasses.replace(base_p, symbols=["SOLUSDT", "ADAUSDT"], hedge_mode=False, portfolio_risk=pr_on, market_sentinel=ms_on)
+        sim_cfg = SimExecutionConfig(0.0001, 0.0002, 0.0005, fill_on_touch=True, include_funding=True, qty_zero_epsilon=1e-8)
+        specs = self._build_test_specs()
+
+        sol_d1 = [100.0 + 2.0 * math.sin(i / 16.0) for i in range(240)]
+        ada_d1 = [1.000 - (i / 239.0) * 0.08 for i in range(240)]
+        b1 = _make_synthetic_day_batch("2026-06-08", ("SOLUSDT", "ADAUSDT"), {"SOLUSDT": sol_d1, "ADAUSDT": ada_d1})
+
+        # Прогреваем BTCUSDT падающим трендом -> BTC BEAR
+        btc_warm: List[Candle] = []
+        ts = b1.day_start_ms - 35 * DAY_MS
+        px = 60_000.0
+        for _ in range(35 * 6):
+            nxt = px * 0.9985
+            btc_warm.append(Candle("BTCUSDT", ts, ts + FOUR_H_MS, px, max(px, nxt) * 1.002, min(px, nxt) * 0.998, nxt, 1000.0))
+            px = nxt
+            ts += FOUR_H_MS
+        btc_test_map = {b1.day_start_ms + FOUR_H_MS: Candle("BTCUSDT", b1.day_start_ms, b1.day_start_ms + FOUR_H_MS, px, px * 1.002, px * 0.997, px * 0.998, 1000.0)}
+
+        sig_ts = b1.day_start_ms + FOUR_H_MS
+        precomp_signals: Dict[int, List[MarkovSignalEvent]] = {
+            sig_ts: [
+                MarkovSignalEvent("SOLUSDT", "LONG", sig_ts, sol_d1[40], "BULL", 0.50, 0.85, 1.2, 2.5, 0.32, volatility_multiplier=0.80),
+                MarkovSignalEvent("ADAUSDT", "LONG", sig_ts, ada_d1[40], "BULL", 0.45, 0.80, 1.0, 0.03, 0.30, volatility_multiplier=0.90),
+            ]
+        }
+        fund_d1 = [(b1.day_start_ms, np.asarray([0.0008, 0.0001], dtype=np.float64))]
+
+        async def _run(raw: bool):
+            slot = runner._build_slot(passport, sim_cfg, specs, min_notional_safety_ratio=0.05)
+            for bc in btc_warm:
+                slot.market_sentinel.update_benchmark(bc)
+            lp = np.asarray([100.0, 1.0], dtype=np.float64)
+            await runner.process_day_batch(
+                b1, [slot], lp, fund_d1, precompiled_signals=precomp_signals, bench_bars_by_close=btc_test_map, use_jit=not raw, raw_mode=raw
+            )
+            await runner._close_open_grids_end_of_sim([slot], b1.day_end_ms)
+            return slot
+
+        s_raw = await _run(raw=True)
+        s_jit = await _run(raw=False)
+        # max_same_side_grids=1 обязан пропустить только SOLUSDT и заблокировать ADAUSDT
+        self.assertEqual(s_raw.entries_opened, 1)
+        self.assertEqual(s_jit.entries_opened, 1)
+        self.assertAlmostEqual(s_jit.fsm.get_equity_usd(), s_raw.fsm.get_equity_usd(), places=8)
+        self.assertAlmostEqual(s_jit.fsm.realized_balance_usd, s_raw.fsm.realized_balance_usd, places=8)
 
 
 if __name__ == "__main__":

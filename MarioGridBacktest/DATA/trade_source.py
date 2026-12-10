@@ -366,6 +366,17 @@ def load_funding_rates(
     return out
 
 
+def load_benchmark_4h_from_1m_cache(
+    warmup_dirs: Sequence[Path | str],
+    benchmark_symbol: str,
+    start_ms: int,
+    end_ms: int,
+) -> List[Candle]:
+    """Загружает полную 4H-историю барометра (например BTCUSDT) из read-only 1m кэша строго в [start_ms, end_ms]."""
+    sym = benchmark_symbol.upper().strip()
+    return load_warmup_4h_from_1m_cache(warmup_dirs, [sym], start_ms, end_ms).get(sym, [])
+
+
 def load_specs_from_exchange_info_file(specs_file: Path | str) -> SpecManager:
     """Загружает реальные биржевые фильтры Binance Futures из read-only файла specifications.json."""
     raw = json.loads(Path(specs_file).read_text(encoding="utf-8"))

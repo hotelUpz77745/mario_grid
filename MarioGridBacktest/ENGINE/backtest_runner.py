@@ -1,9 +1,8 @@
 # Path: MarioGridBacktest/ENGINE/backtest_runner.py
-# Role: Lockstep потиковый раннер MarioGridBacktest поверх общего ядра PositionLifecycleFSM + Numba коридорного сканера
+# Role: Lockstep потиковый раннер MarioGridBacktest поверх общего ядра (Markov + BTC MarketSentinel + PortfolioRiskGuard + Numba JIT)
 
 from __future__ import annotations
 
-import dataclasses
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,28 +18,30 @@ from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalS
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
 from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
+from MarioGridBot.CORE.MARKOV.market_sentinel import MarketSentinel
+from MarioGridBot.CORE.MARKOV.portfolio_risk_guard import PortfolioRiskGuard
 from MarioGridBot.CORE.MARKOV.signal_engine import MarkovSignalEngine
 from MarioGridBot.CORE.models import Candle, MarkovSignalEvent, PositionLifecycleState
 from MarioGridBot.CORE.spec_manager import SpecManager
 from MarioGridBacktest.DATA.trade_source import (
     DAY_MS,
-    FOUR_H_MS,
     DayTickBatch,
     ReadOnlyTradeRepository,
     build_date_range,
     date_to_utc_start_ms,
+    load_benchmark_4h_from_1m_cache,
     load_day_ticks_polars,
     load_funding_rates,
     load_specs_from_exchange_info_file,
     load_warmup_4h_from_1m_cache,
 )
+from MarioGridBacktest.ENGINE.backtest_metrics import BacktestMetricsCollector, InMemoryRuntimeStore
 from MarioGridBacktest.ENGINE.corridor_scanner import HAS_NUMBA, scan_next_event
 from MarioGridBacktest.ENGINE.precompiler import (
     CausalGridPrecompiler,
     PrecompiledBacktestContext,
     compute_context_fingerprint,
 )
-from MarioGridBacktest.ENGINE.backtest_metrics import BacktestMetricsCollector, InMemoryRuntimeStore
 from MarioGridBacktest.ENGINE.sim_broker import BacktestSimBroker, SimExecutionConfig
 
 
@@ -52,6 +53,8 @@ class StrategySimSlot:
     broker: BacktestSimBroker
     aggregator: CandleAggregator
     markov_engine: MarkovSignalEngine
+    market_sentinel: MarketSentinel
+    portfolio_risk_guard: PortfolioRiskGuard
     fsm: PositionLifecycleFSM
     metrics: BacktestMetricsCollector
     low_trigger: np.ndarray
@@ -84,11 +87,39 @@ class BacktestRunOutput:
     equity_series: Dict[str, List[Tuple[int, float]]] = field(default_factory=dict)
 
 
+def _group_funding_by_day(
+    symbols: Sequence[str],
+    test_start_ms: int,
+    test_end_ms: int,
+    ctx: Optional[PrecompiledBacktestContext],
+    raw_funding: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]],
+) -> Dict[int, List[Tuple[int, np.ndarray]]]:
+    by_day: Dict[int, List[Tuple[int, np.ndarray]]] = {}
+    if ctx is not None:
+        for i in range(int(ctx.funding_ts_ms.shape[0])):
+            f_ts = int(ctx.funding_ts_ms[i])
+            by_day.setdefault((f_ts // DAY_MS) * DAY_MS, []).append((f_ts, ctx.funding_rates[i]))
+        return by_day
+    if raw_funding is None:
+        return by_day
+    f_map: Dict[int, np.ndarray] = {}
+    for col, sym in enumerate(symbols):
+        fts, frt = raw_funding[sym]
+        for ts_v, rt_v in zip(fts.tolist(), frt.tolist()):
+            if test_start_ms <= ts_v <= test_end_ms:
+                aligned = (int(ts_v) // 3_600_000) * 3_600_000
+                row = f_map.setdefault(aligned, np.zeros(len(symbols), dtype=np.float64))
+                row[col] = float(rt_v)
+    for f_ts in sorted(f_map.keys()):
+        by_day.setdefault((f_ts // DAY_MS) * DAY_MS, []).append((f_ts, f_map[f_ts]))
+    return by_day
+
+
 class TickBacktestRunner:
     """
     Потиковый Lockstep-бэктестер MarioGridBacktest:
-    - прогоняет 1..N паспортов одновременно за один потоковый проход по суточным aggTrades (0 дублирования тиков на диск);
-    - использует точный код ядра (PositionLifecycleFSM, GridTopologyHealer, GridBuilder, ZoneRatioResolver, MarkovSignalEngine);
+    - прогоняет 1..N паспортов одновременно за один потоковый проход по суточным aggTrades (0 дублирования тиков);
+    - включает полный входной контур Mario: Markov 3x3 + ATR% vol-скейлинг + BTCUSDT MarketSentinel + PortfolioRiskGuard;
     - поддерживает эталонный RAW-режим (`raw_mode=True`) и Numba JIT коридорный режим (`use_jit=True`) с $0.00 паритетом.
     """
 
@@ -115,12 +146,10 @@ class TickBacktestRunner:
         if passport_filter:
             wanted = {w.strip().lower() for w in passport_filter if w.strip()}
             names = [n for n in names if n.lower() in wanted or Path(n).stem.lower() in wanted]
-        passports: List[StrategyPassport] = []
-        for fname in names:
-            p_path = strat_dir / fname
-            slot_id = f"bt_{Path(fname).stem}"
-            passports.append(StrictConfigLoader.load_strategy_passport(p_path, slot_id, slot_template))
-        return passports
+        return [
+            StrictConfigLoader.load_strategy_passport(strat_dir / fname, f"bt_{Path(fname).stem}", slot_template)
+            for fname in names
+        ]
 
     def _build_slot(
         self,
@@ -138,6 +167,8 @@ class TickBacktestRunner:
         hist_len = max(passport.zone_ratio.vpvr_lookback_candles, passport.zone_ratio.extremes_lookback_candles, 150) + 50
         aggregator = CandleAggregator(passport.markov.candle_timeframe, history_maxlen=hist_len)
         markov_engine = MarkovSignalEngine(passport.markov, passport.symbols)
+        market_sentinel = MarketSentinel(passport.market_sentinel, passport.symbols)
+        portfolio_risk_guard = PortfolioRiskGuard(passport.portfolio_risk, passport.start_balance_usd)
         zone_resolver = ZoneRatioResolverFactory.create(passport.zone_ratio)
         grid_builder = GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs)
         grid_validator = GridValidator(specs, min_notional_safety_ratio)
@@ -162,6 +193,8 @@ class TickBacktestRunner:
             income_collector=broker,
             liquidation_retry_delay_sec=0.0,
             clock_ms=broker.clock_ms,
+            market_sentinel=market_sentinel,
+            portfolio_risk_guard=portfolio_risk_guard,
         )
         broker.set_stream_callbacks(fsm.on_position_update, fsm.on_order_trade_update)
         fsm.set_trading_enabled(True)
@@ -170,6 +203,8 @@ class TickBacktestRunner:
             broker=broker,
             aggregator=aggregator,
             markov_engine=markov_engine,
+            market_sentinel=market_sentinel,
+            portfolio_risk_guard=portfolio_risk_guard,
             fsm=fsm,
             metrics=metrics,
             low_trigger=np.full(n_syms, float("-inf"), dtype=np.float64),
@@ -177,12 +212,13 @@ class TickBacktestRunner:
         )
 
     @staticmethod
-    async def _handle_symbol_tick(slot: StrategySimSlot, sym: str, sym_idx: int, px: float, ts_ms: int, symbols: Sequence[str]) -> None:
+    async def _handle_symbol_tick(
+        slot: StrategySimSlot, sym: str, sym_idx: int, px: float, ts_ms: int, symbols: Sequence[str]
+    ) -> None:
         slot.broker.sim_now_ms = ts_ms
         slot.broker.update_price(sym, px)
         slot.fsm.on_price_tick(sym, px)
         await slot.broker.process_tick_for_symbol(sym, px, ts_ms)
-        # Проверяем виртуальный SL строго по затронутому символу (эквивалент 0.1с лупы на каждом тике)
         pair = slot.fsm.states[sym]
         for side in ("LONG", "SHORT"):
             st = pair[side]  # type: ignore[index]
@@ -202,12 +238,12 @@ class TickBacktestRunner:
         sched_ptr: int,
         limit_ts_ms: int,
         precompiled_signals: Optional[Dict[int, List[MarkovSignalEvent]]],
+        bench_bars_by_close: Optional[Dict[int, Candle]],
     ) -> int:
         while sched_ptr < len(sched_events) and sched_events[sched_ptr][0] <= limit_ts_ms:
             ev_ts, ev_kind, payload = sched_events[sched_ptr]
             sched_ptr += 1
 
-            # Синхронизируем актуальные цены до момента события для всех стратегий
             for slot in slots:
                 slot.broker.sim_now_ms = ev_ts
                 for k, sym in enumerate(symbols):
@@ -222,10 +258,16 @@ class TickBacktestRunner:
                     for k, sym in enumerate(symbols):
                         rt = float(rates_row[k])
                         lp = float(last_prices_arr[k])
+                        slot.portfolio_risk_guard.update_funding_rate(sym, rt)
                         if rt != 0.0 and lp > 0.0:
                             slot.broker.apply_funding_event(sym, rt, lp, ev_ts)
             elif ev_kind == "BAR_4H":
                 bar_list: List[Candle] = payload
+                bench_bar = bench_bars_by_close.get(ev_ts) if bench_bars_by_close else None
+                if bench_bar is not None:
+                    for slot in slots:
+                        slot.market_sentinel.update_benchmark(bench_bar)
+
                 if precompiled_signals is not None:
                     sigs_for_ts = precompiled_signals.get(ev_ts, [])
                     for slot in slots:
@@ -233,10 +275,7 @@ class TickBacktestRunner:
                             slot.aggregator.record_closed_candle(c)
                         for sig in sigs_for_ts:
                             slot.signals_seen += 1
-                            opened = await slot.fsm.handle_markov_signal(
-                                sig, slot.aggregator.get_recent_candles(sig.symbol)
-                            )
-                            if opened:
+                            if await slot.fsm.handle_markov_signal(sig, slot.aggregator.get_recent_candles(sig.symbol)):
                                 slot.entries_opened += 1
                                 await slot.broker.flush_pending_events()
                                 slot.refresh_triggers(symbols, symbols.index(sig.symbol))
@@ -247,10 +286,7 @@ class TickBacktestRunner:
                             sig = slot.markov_engine.update_and_evaluate(c.symbol, c)
                             if sig is not None:
                                 slot.signals_seen += 1
-                                opened = await slot.fsm.handle_markov_signal(
-                                    sig, slot.aggregator.get_recent_candles(sig.symbol)
-                                )
-                                if opened:
+                                if await slot.fsm.handle_markov_signal(sig, slot.aggregator.get_recent_candles(sig.symbol)):
                                     slot.entries_opened += 1
                                     await slot.broker.flush_pending_events()
                                     slot.refresh_triggers(symbols, symbols.index(sig.symbol))
@@ -263,29 +299,24 @@ class TickBacktestRunner:
         last_prices_arr: np.ndarray,
         day_funding_events: List[Tuple[int, np.ndarray]],
         precompiled_signals: Optional[Dict[int, List[MarkovSignalEvent]]] = None,
+        bench_bars_by_close: Optional[Dict[int, Candle]] = None,
         use_jit: bool = True,
         raw_mode: bool = False,
     ) -> int:
         """Прогоняет 1 UTC-сутки тиков по всем стратегиям в Lockstep (общий цикл для RAW и JIT)."""
         symbols = batch.symbols
         n_syms = len(symbols)
-        sym_idx_arr = batch.sym_idx
-        ts_arr = batch.ts_ms
-        price_arr = batch.price
+        sym_idx_arr, ts_arr, price_arr = batch.sym_idx, batch.ts_ms, batch.price
         n_ticks = int(ts_arr.shape[0])
 
-        # Строим детерминированный календарь событий суток (8h funding + 6 закрытий 4H-свечей)
         bars_by_close: Dict[int, List[Candle]] = {}
         for sym in symbols:
             for c in batch.bars_4h.get(sym, []):
                 bars_by_close.setdefault(int(c.close_ts_ms), []).append(c)
 
-        sched_events: List[Tuple[int, str, Any]] = []
-        for f_ts, f_row in day_funding_events:
-            sched_events.append((int(f_ts), "FUNDING", f_row))
+        sched_events: List[Tuple[int, str, Any]] = [(int(f_ts), "FUNDING", f_row) for f_ts, f_row in day_funding_events]
         for c_ts in sorted(bars_by_close.keys()):
             sched_events.append((c_ts, "BAR_4H", bars_by_close[c_ts]))
-        # Стабильный порядок при совпадении timestamp: сначала FUNDING, затем BAR_4H
         sched_events.sort(key=lambda item: (item[0], 0 if item[1] == "FUNDING" else 1))
         sched_ptr = 0
 
@@ -293,8 +324,7 @@ class TickBacktestRunner:
         global_high = np.full(n_syms, float("inf"), dtype=np.float64)
 
         def _sync_global(sym_k: Optional[int] = None) -> None:
-            ks = (sym_k,) if sym_k is not None else range(n_syms)
-            for k in ks:
+            for k in ((sym_k,) if sym_k is not None else range(n_syms)):
                 global_low[k] = max(sl.low_trigger[k] for sl in slots)
                 global_high[k] = min(sl.high_trigger[k] for sl in slots)
 
@@ -307,11 +337,10 @@ class TickBacktestRunner:
                 t_ms = int(ts_arr[i])
                 if sched_ptr < len(sched_events) and sched_events[sched_ptr][0] <= t_ms:
                     sched_ptr = await self._fire_scheduled_events_up_to(
-                        slots, symbols, last_prices_arr, sched_events, sched_ptr, t_ms, precompiled_signals
+                        slots, symbols, last_prices_arr, sched_events, sched_ptr, t_ms, precompiled_signals, bench_bars_by_close
                     )
                     _sync_global()
-                s_k = int(sym_idx_arr[i])
-                px = float(price_arr[i])
+                s_k, px = int(sym_idx_arr[i]), float(price_arr[i])
                 last_prices_arr[s_k] = px
                 sym = symbols[s_k]
                 for sl in slots:
@@ -328,11 +357,10 @@ class TickBacktestRunner:
                 next_sched = sched_events[sched_ptr][0] if sched_ptr < len(sched_events) else (batch.day_end_ms + 1)
                 if int(ts_arr[cursor]) >= next_sched:
                     sched_ptr = await self._fire_scheduled_events_up_to(
-                        slots, symbols, last_prices_arr, sched_events, sched_ptr, int(ts_arr[cursor]), precompiled_signals
+                        slots, symbols, last_prices_arr, sched_events, sched_ptr, int(ts_arr[cursor]), precompiled_signals, bench_bars_by_close
                     )
                     _sync_global()
                     continue
-
                 hit = scan_next_event(
                     cursor, n_ticks, sym_idx_arr, ts_arr, price_arr, global_low, global_high, last_prices_arr, next_sched, use_jit=use_jit
                 )
@@ -341,14 +369,12 @@ class TickBacktestRunner:
                 t_ms = int(ts_arr[hit])
                 if t_ms >= next_sched:
                     sched_ptr = await self._fire_scheduled_events_up_to(
-                        slots, symbols, last_prices_arr, sched_events, sched_ptr, t_ms, precompiled_signals
+                        slots, symbols, last_prices_arr, sched_events, sched_ptr, t_ms, precompiled_signals, bench_bars_by_close
                     )
                     _sync_global()
                     cursor = hit
                     continue
-
-                s_k = int(sym_idx_arr[hit])
-                px = float(price_arr[hit])
+                s_k, px = int(sym_idx_arr[hit]), float(price_arr[hit])
                 sym = symbols[s_k]
                 for sl in slots:
                     if px <= float(sl.low_trigger[s_k]) or px >= float(sl.high_trigger[s_k]):
@@ -357,20 +383,16 @@ class TickBacktestRunner:
                 _sync_global(s_k)
                 cursor = hit + 1
 
-        # Отрабатываем хвост событий суток (включая закрытие 20:00..24:00 бара и 00:00 UTC Маркова)
         if sched_ptr < len(sched_events):
             await self._fire_scheduled_events_up_to(
-                slots, symbols, last_prices_arr, sched_events, sched_ptr, batch.day_end_ms, precompiled_signals
+                slots, symbols, last_prices_arr, sched_events, sched_ptr, batch.day_end_ms, precompiled_signals, bench_bars_by_close
             )
             _sync_global()
-
-        # Фиксируем дневную точку кривой эквити
         for sl in slots:
             sl.metrics.record_equity_point(batch.day_end_ms, sl.fsm.get_equity_usd())
         return n_ticks
 
     async def _close_open_grids_end_of_sim(self, slots: Sequence[StrategySimSlot], end_ts_ms: int) -> None:
-        """Честно закрывает незавершённые в момент конца периода сетки по последней цене (END_OF_SIM, как в Mario)."""
         for sl in slots:
             sl.broker.sim_now_ms = end_ts_ms
             for st in sl.fsm.get_active_states():
@@ -385,6 +407,7 @@ class TickBacktestRunner:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         passport_filter: Optional[Sequence[str]] = None,
+        custom_passports: Optional[List[StrategyPassport]] = None,
         use_jit: bool = True,
         raw_mode: bool = False,
         force_recompile: bool = False,
@@ -402,25 +425,24 @@ class TickBacktestRunner:
         min_notional_safety = float(ex_cfg["min_notional_safety_pct"]) / 100.0
         io_workers = int(ex_cfg["io_workers"])
 
-        symbols = [str(s).upper().strip() for s in self.cfg["symbols"]]
-        passports = self.build_passports(passport_filter)
+        passports = list(custom_passports) if custom_passports is not None else self.build_passports(passport_filter)
         if not passports:
             raise ValueError("No strategy passports selected for backtest")
+        symbols = list(passports[0].symbols)
+        bench_sym = passports[0].market_sentinel.benchmark_symbol
 
         repo = ReadOnlyTradeRepository(ds["trades_dirs"])
         cov = repo.audit_coverage(symbols, s_date, e_date)
         if cov["missing_count"] > 0:
-            raise FileNotFoundError(
-                f"Incomplete aggTrades coverage ({cov['missing_count']} missing out of {cov['total_expected']}): "
-                f"{cov['missing'][:5]}"
-            )
+            raise FileNotFoundError(f"Incomplete aggTrades coverage ({cov['missing_count']} missing): {cov['missing'][:5]}")
 
         specs = load_specs_from_exchange_info_file(ds["specs_file"])
         test_start_ms = date_to_utc_start_ms(s_date)
         test_end_ms = date_to_utc_start_ms(e_date) + DAY_MS
         warmup_start_ms = test_start_ms - warmup_days * DAY_MS
+        all_same_markov = len({p.markov for p in passports}) == 1
 
-        fp = compute_context_fingerprint(symbols, s_date, e_date, warmup_days, passports[0].markov, cov["total_zip_bytes"])
+        fp = compute_context_fingerprint(symbols, s_date, e_date, warmup_days, passports[0].markov, cov["total_zip_bytes"], bench_sym)
         cache_dir = (self.bt_dir / str(self.cfg["paths"]["cache_dir"])).resolve()
         cache_path = cache_dir / f"precompiled_4h_{s_date}_{e_date}.npz"
 
@@ -432,18 +454,15 @@ class TickBacktestRunner:
                 if loaded.fingerprint == fp:
                     ctx = loaded
                     used_cache = True
-                    self.logger.info(
-                        f"Loaded valid precompiled 4H+Markov cache: {cache_path.name} ({len(ctx.signals)} signals)"
-                    )
+                    self.logger.info(f"Loaded precompiled 4H+BTC+Markov cache: {cache_path.name} ({len(ctx.signals)} signals)")
             except Exception as exc:
                 self.logger.warning(f"Precompiled cache unreadable, rebuilding ({exc})")
 
         dates = build_date_range(s_date, e_date)
-
-        # Если запрошена только прекомпиляция
         if precompile_only:
             if ctx is None:
                 warmup_bars = load_warmup_4h_from_1m_cache(ds["warmup_1m_dirs"], symbols, warmup_start_ms, test_start_ms)
+                bench_bars = load_benchmark_4h_from_1m_cache(ds["warmup_1m_dirs"], bench_sym, warmup_start_ms, test_end_ms)
                 raw_funding = load_funding_rates(ds["funding_dir"], symbols, test_start_ms, test_end_ms)
                 test_bars_acc: Dict[str, List[Candle]] = {s: [] for s in symbols}
                 for d_str in dates:
@@ -454,39 +473,32 @@ class TickBacktestRunner:
                     fingerprint=fp, symbols=symbols, start_date=s_date, end_date=e_date,
                     test_start_ms=test_start_ms, test_end_ms=test_end_ms, warmup_bars_4h=warmup_bars,
                     test_bars_4h=test_bars_acc, raw_funding=raw_funding, markov_cfg=passports[0].markov,
+                    benchmark_symbol=bench_sym, benchmark_bars_4h=bench_bars,
                 )
                 ctx.save_npz(cache_path)
             return BacktestRunOutput(s_date, e_date, len(dates), 0, time.perf_counter() - t0, used_cache, cache_path, [])
 
-        # Подготовка слотов и прогрев (220д строго до test_start_ms)
         slots = [self._build_slot(p, sim_cfg, specs, min_notional_safety) for p in passports]
         warmup_bars = ctx.get_warmup_candles() if ctx is not None else load_warmup_4h_from_1m_cache(
             ds["warmup_1m_dirs"], symbols, warmup_start_ms, test_start_ms
         )
         raw_funding = None if ctx is not None else load_funding_rates(ds["funding_dir"], symbols, test_start_ms, test_end_ms)
+        funding_by_day = _group_funding_by_day(symbols, test_start_ms, test_end_ms, ctx, raw_funding)
 
-        # Построение таблицы 8h фандинга по дням
-        funding_by_day: Dict[int, List[Tuple[int, np.ndarray]]] = {}
-        if ctx is not None:
-            for f_i in range(int(ctx.funding_ts_ms.shape[0])):
-                f_ts = int(ctx.funding_ts_ms[f_i])
-                day_key = (f_ts // DAY_MS) * DAY_MS
-                funding_by_day.setdefault(day_key, []).append((f_ts, ctx.funding_rates[f_i]))
+        bench_all: Optional[List[Candle]] = None
+        if ctx is not None and ctx.bench_open_ts_ms is not None and ctx.bench_open_ts_ms.shape[0] > 0:
+            bench_warmup, bench_test_map = ctx.get_benchmark_warmup_and_test()
         else:
-            assert raw_funding is not None
-            f_map: Dict[int, np.ndarray] = {}
-            for col, sym in enumerate(symbols):
-                fts, frt = raw_funding[sym]
-                for ts_v, rt_v in zip(fts.tolist(), frt.tolist()):
-                    if test_start_ms <= ts_v <= test_end_ms:
-                        aligned = (int(ts_v) // 3_600_000) * 3_600_000
-                        row = f_map.setdefault(aligned, np.zeros(len(symbols), dtype=np.float64))
-                        row[col] = float(rt_v)
-            for f_ts in sorted(f_map.keys()):
-                day_key = (f_ts // DAY_MS) * DAY_MS
-                funding_by_day.setdefault(day_key, []).append((f_ts, f_map[f_ts]))
+            bench_all = load_benchmark_4h_from_1m_cache(ds["warmup_1m_dirs"], bench_sym, warmup_start_ms, test_end_ms)
+            bench_warmup = [c for c in bench_all if c.close_ts_ms <= test_start_ms]
+            bench_test_map = {int(c.close_ts_ms): c for c in bench_all if c.close_ts_ms > test_start_ms}
 
-        # Прогреваем буфер свечей и (если нет кэша) MarkovSignalEngine на всех слотах
+        # Прогрев барометра BTCUSDT и всех 14 монет строго <= test_start_ms
+        use_precomp_signals = (ctx is not None) and all_same_markov
+        for sl in slots:
+            for bc in bench_warmup:
+                sl.market_sentinel.update_benchmark(bc)
+
         last_prices_arr = np.zeros(len(symbols), dtype=np.float64)
         for col, sym in enumerate(symbols):
             w_list = warmup_bars.get(sym, [])
@@ -495,7 +507,7 @@ class TickBacktestRunner:
             for sl in slots:
                 for c in w_list:
                     sl.aggregator.record_closed_candle(c)
-                    if ctx is None:
+                    if not use_precomp_signals:
                         sl.markov_engine.update_and_evaluate(sym, c)
                 if w_list:
                     sl.broker.update_price(sym, w_list[-1].close)
@@ -503,27 +515,27 @@ class TickBacktestRunner:
         for sl in slots:
             sl.metrics.record_equity_point(test_start_ms, sl.fsm.get_equity_usd())
 
-        precomp_signals = ctx.get_signals_by_close_ts() if ctx is not None else None
+        precomp_signals = ctx.get_signals_by_close_ts() if use_precomp_signals else None
         collected_test_bars: Dict[str, List[Candle]] = {s: [] for s in symbols}
         total_ticks = 0
 
         self.logger.info(
             f"Starting tick backtest {s_date}..{e_date} ({len(dates)}d, {len(symbols)} symbols, "
-            f"{len(slots)} passports, jit={use_jit and HAS_NUMBA}, raw={raw_mode}, cache_hit={used_cache})"
+            f"{len(slots)} variants, btc_bars={len(bench_warmup)}+{len(bench_test_map)}, jit={use_jit and HAS_NUMBA}, cache={used_cache})"
         )
 
         for idx_d, d_str in enumerate(dates, start=1):
             batch = load_day_ticks_polars(repo, symbols, d_str, max_workers=io_workers)
-            if ctx is None:
+            if ctx is None and all_same_markov:
                 for s in symbols:
                     collected_test_bars[s].extend(batch.bars_4h[s])
-            day_fund = funding_by_day.get(batch.day_start_ms, [])
             n_t = await self.process_day_batch(
                 batch=batch,
                 slots=slots,
                 last_prices_arr=last_prices_arr,
-                day_funding_events=day_fund,
+                day_funding_events=funding_by_day.get(batch.day_start_ms, []),
                 precompiled_signals=precomp_signals,
+                bench_bars_by_close=bench_test_map,
                 use_jit=use_jit,
                 raw_mode=raw_mode,
             )
@@ -533,28 +545,17 @@ class TickBacktestRunner:
                 self.logger.info(
                     f"Day {idx_d:3d}/{len(dates)} ({d_str}) | ticks={total_ticks:,} | "
                     f"leader={lead.passport.strategy_id} eq=${lead.fsm.get_equity_usd():.2f} "
-                    f"(cycles={len(lead.metrics.cycles)}) | elapsed={time.perf_counter()-t0:.1f}s"
+                    f"(dd={lead.metrics.max_dd_pct:.1f}%, cyc={len(lead.metrics.cycles)}) | {time.perf_counter()-t0:.1f}s"
                 )
 
-        # Сохраняем прекомпилированный 4H+Funding+Markov кэш на диск (< 2 МБ) если его ещё не было
-        if ctx is None and raw_funding is not None:
+        if ctx is None and all_same_markov and raw_funding is not None:
             built_ctx = CausalGridPrecompiler.compile_from_bars(
-                fingerprint=fp,
-                symbols=symbols,
-                start_date=s_date,
-                end_date=e_date,
-                test_start_ms=test_start_ms,
-                test_end_ms=test_end_ms,
-                warmup_bars_4h=warmup_bars,
-                test_bars_4h=collected_test_bars,
-                raw_funding=raw_funding,
-                markov_cfg=passports[0].markov,
+                fingerprint=fp, symbols=symbols, start_date=s_date, end_date=e_date,
+                test_start_ms=test_start_ms, test_end_ms=test_end_ms, warmup_bars_4h=warmup_bars,
+                test_bars_4h=collected_test_bars, raw_funding=raw_funding, markov_cfg=passports[0].markov,
+                benchmark_symbol=bench_sym, benchmark_bars_4h=bench_all,
             )
             built_ctx.save_npz(cache_path)
-            self.logger.info(
-                f"Saved precompiled 4H+Markov cache: {cache_path.name} "
-                f"({cache_path.stat().st_size / 1024:.1f} KB, {len(built_ctx.signals)} signals)"
-            )
 
         open_before_close = {sl.passport.strategy_id: sl.fsm.count_active_grids() for sl in slots}
         await self._close_open_grids_end_of_sim(slots, test_end_ms)
@@ -576,13 +577,5 @@ class TickBacktestRunner:
             eq_series[sl.passport.strategy_id] = list(sl.metrics.equity_points)
 
         return BacktestRunOutput(
-            start_date=s_date,
-            end_date=e_date,
-            days=len(dates),
-            total_ticks_scanned=total_ticks,
-            elapsed_sec=round(time.perf_counter() - t0, 2),
-            used_precompiled_cache=used_cache,
-            precompiled_cache_path=cache_path,
-            summaries=summaries,
-            equity_series=eq_series,
+            s_date, e_date, len(dates), total_ticks, round(time.perf_counter() - t0, 2), used_cache, cache_path, summaries, eq_series
         )

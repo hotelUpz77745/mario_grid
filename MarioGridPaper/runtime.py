@@ -30,6 +30,8 @@ from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalS
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
 from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
+from MarioGridBot.CORE.MARKOV.market_sentinel import MarketSentinel
+from MarioGridBot.CORE.MARKOV.portfolio_risk_guard import PortfolioRiskGuard
 from MarioGridBot.CORE.MARKOV.signal_engine import MarkovSignalEngine
 from MarioGridBot.CORE.models import Candle
 from MarioGridBot.CORE.ports import BackupExportPort
@@ -53,6 +55,8 @@ class PaperStrategySlot:
     broker: PaperGridBroker
     aggregator: CandleAggregator
     markov_engine: MarkovSignalEngine
+    market_sentinel: MarketSentinel
+    portfolio_risk_guard: PortfolioRiskGuard
     fsm: PositionLifecycleFSM
     reconciler: ExchangeReconciler
     analytics: GridAnalyticsManager
@@ -274,6 +278,8 @@ class MarioGridPaperRuntime:
 
         for p in passports:
             all_symbols.update(p.symbols)
+            if p.market_sentinel.enabled and p.market_sentinel.btc_sentiment_enabled:
+                all_symbols.add(p.market_sentinel.benchmark_symbol)
             broker = PaperGridBroker(
                 slot_id=p.slot_id,
                 cfg=paper_cfg,
@@ -298,6 +304,8 @@ class MarioGridPaperRuntime:
             hist_len = max(p.zone_ratio.vpvr_lookback_candles, p.zone_ratio.extremes_lookback_candles, 150) + 50
             aggregator = CandleAggregator(p.markov.candle_timeframe, history_maxlen=hist_len)
             markov_engine = MarkovSignalEngine(p.markov, p.symbols)
+            market_sentinel = MarketSentinel(p.market_sentinel, p.symbols)
+            portfolio_risk_guard = PortfolioRiskGuard(p.portfolio_risk, p.start_balance_usd)
             zone_resolver = ZoneRatioResolverFactory.create(p.zone_ratio)
             grid_builder = GridBuilderFactory.create(p.grid, GridCapitalSizer(p.sizing), spec_manager)
             grid_validator = GridValidator(spec_manager, bf_cfg.min_notional_safety_ratio)
@@ -322,10 +330,16 @@ class MarioGridPaperRuntime:
                 income_collector=broker,
                 on_event=_sink,
                 liquidation_retry_delay_sec=0.0,
+                market_sentinel=market_sentinel,
+                portfolio_risk_guard=portfolio_risk_guard,
             )
             broker.set_stream_callbacks(fsm.on_position_update, fsm.on_order_trade_update)
             reconciler = ExchangeReconciler(fsm)
-            slots.append(PaperStrategySlot(p, broker, aggregator, markov_engine, fsm, reconciler, analytics))
+            slots.append(
+                PaperStrategySlot(
+                    p, broker, aggregator, markov_engine, market_sentinel, portfolio_risk_guard, fsm, reconciler, analytics
+                )
+            )
 
         kline_intervals = sorted({s.passport.markov.candle_timeframe for s in slots})
         price_stream = BinanceHotPriceStream(
@@ -385,6 +399,13 @@ class MarioGridPaperRuntime:
             start_ms = closed_end_ms - (self.bf_cfg.warmup_days * 86_400_000)
 
             slot.fsm.set_trading_enabled(False)
+            if slot.passport.market_sentinel.enabled and slot.passport.market_sentinel.btc_sentiment_enabled:
+                bench_sym = slot.passport.market_sentinel.benchmark_symbol
+                bench_bars = await self._fetch_klines_range(bench_sym, tf, tf_ms, start_ms, closed_end_ms)
+                for bc in bench_bars:
+                    slot.aggregator.record_closed_candle(bc)
+                    slot.market_sentinel.update_benchmark(bc)
+                    total_bars += 1
             for sym in slot.passport.symbols:
                 bars = await self._fetch_klines_range(sym, tf, tf_ms, start_ms, closed_end_ms)
                 for c in bars:
@@ -424,7 +445,13 @@ class MarioGridPaperRuntime:
         iv = interval.lower().strip()
         sym = candle.symbol.upper().strip()
         for slot in self.slots:
-            if slot.passport.markov.candle_timeframe != iv or sym not in slot.passport.symbols:
+            if slot.passport.markov.candle_timeframe != iv:
+                continue
+            ms_cfg = slot.passport.market_sentinel
+            if ms_cfg.enabled and ms_cfg.btc_sentiment_enabled and sym == ms_cfg.benchmark_symbol:
+                if slot.aggregator.record_closed_candle(candle):
+                    slot.market_sentinel.update_benchmark(candle)
+            if sym not in slot.passport.symbols:
                 continue
             if not slot.aggregator.record_closed_candle(candle):
                 continue
@@ -440,7 +467,11 @@ class MarioGridPaperRuntime:
             tf = slot.passport.markov.candle_timeframe
             tf_ms = timeframe_to_ms(tf)
             closed_end_ms = (now_ms // tf_ms) * tf_ms
-            for sym in slot.passport.symbols:
+            catchup_syms = list(slot.passport.symbols)
+            ms_cfg = slot.passport.market_sentinel
+            if ms_cfg.enabled and ms_cfg.btc_sentiment_enabled and ms_cfg.benchmark_symbol not in catchup_syms:
+                catchup_syms.insert(0, ms_cfg.benchmark_symbol)
+            for sym in catchup_syms:
                 last_close = slot.aggregator.get_last_close_ts_ms(sym)
                 if last_close is None or last_close >= closed_end_ms:
                     continue

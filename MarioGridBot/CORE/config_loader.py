@@ -150,6 +150,9 @@ class MarkovConfig:
     confidence_scale: float
     min_size_multiplier: float
     max_size_multiplier: float
+    target_atr_pct_ratio: Optional[float]
+    vol_min_multiplier: float
+    vol_max_multiplier: float
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "MarkovConfig":
@@ -186,6 +189,83 @@ class MarkovConfig:
             confidence_scale=float(raw["confidence_scale"]),
             min_size_multiplier=float(raw["min_size_multiplier"]),
             max_size_multiplier=float(raw["max_size_multiplier"]),
+            target_atr_pct_ratio=_opt_pct_to_ratio(raw["target_atr_pct"]),
+            vol_min_multiplier=float(raw["vol_min_multiplier"]),
+            vol_max_multiplier=float(raw["vol_max_multiplier"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MarketSentinelConfig:
+    enabled: bool
+    benchmark_symbol: str
+    btc_sentiment_enabled: bool
+    btc_ema_period: int
+    btc_adx_period: int
+    btc_chop_adx_threshold: float
+    btc_ret_lookback_days: int
+    btc_chop_size_multiplier: float
+    btc_counter_long_multiplier: float
+    btc_counter_short_multiplier: float
+    block_long_in_btc_bear: bool
+    breadth_enabled: bool
+    breadth_adx_period: int
+    breadth_min_adx: float
+    breadth_min_trending_coins: int
+    breadth_defensive_multiplier: float
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "MarketSentinelConfig":
+        return cls(
+            enabled=bool(raw["enabled"]),
+            benchmark_symbol=str(raw["benchmark_symbol"]).upper().strip(),
+            btc_sentiment_enabled=bool(raw["btc_sentiment_enabled"]),
+            btc_ema_period=int(raw["btc_ema_period"]),
+            btc_adx_period=int(raw["btc_adx_period"]),
+            btc_chop_adx_threshold=float(raw["btc_chop_adx_threshold"]),
+            btc_ret_lookback_days=int(raw["btc_ret_lookback_days"]),
+            btc_chop_size_multiplier=float(raw["btc_chop_size_multiplier"]),
+            btc_counter_long_multiplier=float(raw["btc_counter_long_multiplier"]),
+            btc_counter_short_multiplier=float(raw["btc_counter_short_multiplier"]),
+            block_long_in_btc_bear=bool(raw["block_long_in_btc_bear"]),
+            breadth_enabled=bool(raw["breadth_enabled"]),
+            breadth_adx_period=int(raw["breadth_adx_period"]),
+            breadth_min_adx=float(raw["breadth_min_adx"]),
+            breadth_min_trending_coins=int(raw["breadth_min_trending_coins"]),
+            breadth_defensive_multiplier=float(raw["breadth_defensive_multiplier"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioRiskConfig:
+    enabled: bool
+    max_same_side_grids: Optional[int]
+    max_portfolio_risk_ratio: Optional[float]
+    dd_throttle_enabled: bool
+    dd_tier1_ratio: float
+    dd_tier1_multiplier: float
+    dd_tier2_ratio: float
+    dd_tier2_multiplier: float
+    funding_guard_enabled: bool
+    max_adverse_funding_rate: float
+    adverse_funding_multiplier: float
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "PortfolioRiskConfig":
+        return cls(
+            enabled=bool(raw["enabled"]),
+            max_same_side_grids=(
+                int(raw["max_same_side_grids"]) if raw["max_same_side_grids"] is not None else None
+            ),
+            max_portfolio_risk_ratio=_opt_pct_to_ratio(raw["max_portfolio_risk_pct"]),
+            dd_throttle_enabled=bool(raw["dd_throttle_enabled"]),
+            dd_tier1_ratio=_pct_to_ratio(raw["dd_tier1_pct"]),
+            dd_tier1_multiplier=float(raw["dd_tier1_multiplier"]),
+            dd_tier2_ratio=_pct_to_ratio(raw["dd_tier2_pct"]),
+            dd_tier2_multiplier=float(raw["dd_tier2_multiplier"]),
+            funding_guard_enabled=bool(raw["funding_guard_enabled"]),
+            max_adverse_funding_rate=_pct_to_ratio(raw["max_adverse_funding_pct"]),
+            adverse_funding_multiplier=float(raw["adverse_funding_multiplier"]),
         )
 
 
@@ -287,6 +367,8 @@ class StrategyPassport:
     hedge_mode: bool
     sizing: SizingConfig
     markov: MarkovConfig
+    market_sentinel: MarketSentinelConfig
+    portfolio_risk: PortfolioRiskConfig
     zone_ratio: ZoneRatioConfig
     grid: GridConfig
 
@@ -323,6 +405,8 @@ class StrictConfigLoader:
             hedge_mode=bool(raw["hedge_mode"]),
             sizing=SizingConfig.from_dict(slot_cfg["sizing"]),
             markov=MarkovConfig.from_dict(raw["markov"]),
+            market_sentinel=MarketSentinelConfig.from_dict(raw["market_sentinel"]),
+            portfolio_risk=PortfolioRiskConfig.from_dict(raw["portfolio_risk"]),
             zone_ratio=ZoneRatioConfig.from_dict(raw["zone_ratio"]),
             grid=GridConfig.from_dict(raw["grid"]),
         )

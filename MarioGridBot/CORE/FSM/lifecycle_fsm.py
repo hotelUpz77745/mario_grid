@@ -23,6 +23,8 @@ from MarioGridBot.CORE.GRID.grid_builder import BaseGridBuilder, GridBlueprint
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
 from MarioGridBot.CORE.GRID.zone_ratio_resolver import BaseZoneRatioResolver
+from MarioGridBot.CORE.MARKOV.market_sentinel import MarketSentinel
+from MarioGridBot.CORE.MARKOV.portfolio_risk_guard import PortfolioRiskGuard
 from MarioGridBot.CORE.models import (
     Candle,
     CycleRecord,
@@ -69,6 +71,8 @@ class PositionLifecycleFSM:
         on_event: Optional[DomainEventSink] = None,
         liquidation_retry_delay_sec: float = 0.35,
         clock_ms: Optional[Callable[[], int]] = None,
+        market_sentinel: Optional[MarketSentinel] = None,
+        portfolio_risk_guard: Optional[PortfolioRiskGuard] = None,
     ):
         self.passport = passport
         self.broker = broker
@@ -84,6 +88,8 @@ class PositionLifecycleFSM:
         self.qty_zero_epsilon = float(qty_zero_epsilon)
         self.taker_fee_rate = float(taker_fee_rate)
         self.on_event = on_event
+        self.market_sentinel = market_sentinel
+        self.portfolio_risk_guard = portfolio_risk_guard
         self.logger = UnifiedLogger(f"LifecycleFSM[{passport.slot_id}]")
 
         self.trading_enabled: bool = False
@@ -176,7 +182,6 @@ class PositionLifecycleFSM:
         sym = state.symbol
         state.lifecycle = PositionLifecycleState.FINALIZING
         state.reset_to_default(now_ts_ms=record.closed_ts_ms)
-
         already = record.cycle_id in self._finalized_cycle_ids or (
             self.analytics is not None and self.analytics.has_cycle(record.cycle_id)
         )
@@ -185,18 +190,13 @@ class PositionLifecycleFSM:
             self._finalized_cycle_ids.add(record.cycle_id)
             self.realized_balance_usd += record.net_pnl_usd
             eq_after = self.get_equity_usd()
-            if self.analytics is not None:
-                recorded = bool(self.analytics.record_completed_cycle(record, current_equity_usd=eq_after))
-            else:
-                recorded = True
+            recorded = bool(self.analytics.record_completed_cycle(record, current_equity_usd=eq_after)) if self.analytics else True
         else:
             eq_after = self.get_equity_usd()
-
         self._persist(sym)
         if self.analytics is not None:
             self.analytics.update_active_grids(self.get_active_states(), self.last_prices, eq_after)
             self.analytics.flush()
-
         self.logger.info(
             f"[{sym}][{record.side}] CYCLE CLOSED ({record.exit_reason}) | fills={record.grid_fills_count} "
             f"net=${record.net_pnl_usd:+.2f} | {record.exit_detail}"
@@ -272,9 +272,26 @@ class PositionLifecycleFSM:
             if ref_px <= 0.0:
                 return False
 
+            # Полный входной контур Mario: confidence * vol * MarketSentinel(BTC) * PortfolioRiskGuard
+            eff_mult = signal.effective_size_multiplier
+            if self.market_sentinel is not None:
+                s_dec = self.market_sentinel.evaluate(side)
+                if not s_dec.allowed:
+                    self.logger.info(f"[{sym}][{side}] SKIP by MarketSentinel (btc={s_dec.btc_regime})")
+                    return False
+                eff_mult *= s_dec.size_multiplier
+
+            cur_eq = self.get_equity_usd()
+            if self.portfolio_risk_guard is not None:
+                r_dec = self.portfolio_risk_guard.evaluate(sym, side, cur_eq, self.get_active_states())
+                if not r_dec.allowed:
+                    self.logger.info(f"[{sym}][{side}] SKIP by PortfolioRiskGuard ({r_dec.block_reason})")
+                    return False
+                eff_mult *= r_dec.size_multiplier
+
             zr = self.zone_resolver.resolve(side, ref_px, signal, recent_candles)
             bp: Optional[GridBlueprint] = self.grid_builder.build(
-                sym, side, ref_px, zr.unload_zone_ratio, zr.mode, self.get_equity_usd(), signal.confidence_multiplier
+                sym, side, ref_px, zr.unload_zone_ratio, zr.mode, cur_eq, eff_mult
             )
             if bp is None:
                 return False
@@ -301,55 +318,39 @@ class PositionLifecycleFSM:
             fill_qty = float(res.data.get("executedQty") or bp.initial_entry_qty)
             fill_px = float(res.data.get("avgPrice") or ref_px) or ref_px
             final_bp = self.grid_builder.build(
-                sym, side, fill_px, zr.unload_zone_ratio, zr.mode, self.get_equity_usd(), signal.confidence_multiplier
+                sym, side, fill_px, zr.unload_zone_ratio, zr.mode, self.get_equity_usd(), eff_mult
             )
             active_bp = final_bp if (final_bp is not None and self.grid_validator.validate(final_bp).ok) else bp
 
-            state.lifecycle = PositionLifecycleState.PLACING_GRID
-            state.pending_entry = False
-            state.in_position = True
-            state.entry_price = fill_px
-            state.avg_entry_price = fill_px
-            state.position_qty = fill_qty
-            state.initial_entry_qty = fill_qty
-            state.allocated_notional_usd = active_bp.allocated_notional_usd
-            state.grid_mode = active_bp.grid_mode
-            state.zone_ratio_mode = active_bp.zone_ratio_mode
-            state.unload_zone_ratio = active_bp.unload_zone_ratio
-            state.lower_price = active_bp.lower_price
-            state.upper_price = active_bp.upper_price
-            state.stop_loss_price = active_bp.stop_loss_price
-            state.anchor_index = active_bp.anchor_index
-            state.cur_grid_index = active_bp.anchor_index
-            state.single_level_qty = active_bp.single_level_qty
-            state.levels = list(active_bp.levels)
-            state.accrued_fees_usd += (fill_qty * fill_px) * self.taker_fee_rate
+            state.apply_opened_grid(
+                fill_px=fill_px,
+                fill_qty=fill_qty,
+                allocated_notional_usd=active_bp.allocated_notional_usd,
+                grid_mode=active_bp.grid_mode,
+                zone_ratio_mode=active_bp.zone_ratio_mode,
+                unload_zone_ratio=active_bp.unload_zone_ratio,
+                lower_price=active_bp.lower_price,
+                upper_price=active_bp.upper_price,
+                stop_loss_price=active_bp.stop_loss_price,
+                anchor_index=active_bp.anchor_index,
+                single_level_qty=active_bp.single_level_qty,
+                levels=active_bp.levels,
+                entry_fee_usd=(fill_qty * fill_px) * self.taker_fee_rate,
+            )
             self._persist(sym)
 
             placed = await self.executor.place_initial_grid(state)
             state.lifecycle = PositionLifecycleState.ACTIVE
             self._persist(sym)
-
             if self.analytics is not None:
                 self.analytics.update_active_grids(self.get_active_states(), self.last_prices, self.get_equity_usd())
                 self.analytics.flush()
-
             self._emit_event(
                 GridOpenedEvent(
-                    slot_id=self.passport.slot_id,
-                    symbol=sym,
-                    side=side,
-                    grid_mode=active_bp.grid_mode,
-                    zone_ratio_mode=active_bp.zone_ratio_mode,
-                    entry_price=fill_px,
-                    entry_qty=fill_qty,
-                    allocated_notional_usd=active_bp.allocated_notional_usd,
-                    lower_price=active_bp.lower_price,
-                    upper_price=active_bp.upper_price,
-                    stop_loss_price=active_bp.stop_loss_price,
-                    cur_grid_index=active_bp.anchor_index,
-                    total_levels=len(state.levels),
-                    placed_limits_count=placed,
+                    self.passport.slot_id, sym, side, active_bp.grid_mode, active_bp.zone_ratio_mode,
+                    fill_px, fill_qty, active_bp.allocated_notional_usd, active_bp.lower_price,
+                    active_bp.upper_price, active_bp.stop_loss_price, active_bp.anchor_index,
+                    len(state.levels), placed,
                 )
             )
             return True

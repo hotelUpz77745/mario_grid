@@ -52,7 +52,71 @@
         "min_size_multiplier": 0.5,
         "_desc_min_size_multiplier": "Нижний кламп множителя уверенности (0.5)",
         "max_size_multiplier": 1.75,
-        "_desc_max_size_multiplier": "Верхний кламп множителя уверенности (1.75)"
+        "_desc_max_size_multiplier": "Верхний кламп множителя уверенности (1.75)",
+        "target_atr_pct": 2.0,
+        "_desc_target_atr_pct": "Целевая 4H волатильность ATR/Close в % от 100 для ATR-скейлинга сайза (2.0 = 2.0%; null = выкл, паритет с Mario)",
+        "vol_min_multiplier": 0.35,
+        "_desc_vol_min_multiplier": "Нижний кламп волатильностного множителя ATR% (0.35)",
+        "vol_max_multiplier": 1.25,
+        "_desc_vol_max_multiplier": "Верхний кламп волатильностного множителя ATR% (1.25)"
+    },
+    "market_sentinel": {
+        "enabled": true,
+        "_desc_enabled": "Кросс-рыночный барометр сентимента BTCUSDT (полный паритет с Mario; BTC не торгуется)",
+        "benchmark_symbol": "BTCUSDT",
+        "_desc_benchmark_symbol": "Символ-барометр рынка ('BTCUSDT')",
+        "btc_sentiment_enabled": true,
+        "_desc_btc_sentiment_enabled": "true = корректировать сайз альтов по тренду/пиле BTC",
+        "btc_ema_period": 50,
+        "_desc_btc_ema_period": "Период EMA по BTC на свечах 4H (50)",
+        "btc_adx_period": 14,
+        "_desc_btc_adx_period": "Период ADX по BTC на свечах 4H (14)",
+        "btc_chop_adx_threshold": 18.0,
+        "_desc_btc_chop_adx_threshold": "Ниже ADX=18.0 по BTC рынок считается пилой CHOP -> сайз режется",
+        "btc_ret_lookback_days": 20,
+        "_desc_btc_ret_lookback_days": "Окно доходности BTC в днях (20)",
+        "btc_chop_size_multiplier": 0.5,
+        "_desc_btc_chop_size_multiplier": "Множитель сайза при BTC CHOP (0.50)",
+        "btc_counter_long_multiplier": 0.4,
+        "_desc_btc_counter_long_multiplier": "Множитель для LONG против BTC BEAR (0.40)",
+        "btc_counter_short_multiplier": 0.5,
+        "_desc_btc_counter_short_multiplier": "Множитель для SHORT против BTC BULL (0.50)",
+        "block_long_in_btc_bear": false,
+        "_desc_block_long_in_btc_bear": "false = резать множителем 0.40 вместо жёсткой блокировки",
+        "breadth_enabled": false,
+        "_desc_breadth_enabled": "Ширина рынка (false по итогам Mario ADR-017)",
+        "breadth_adx_period": 14,
+        "_desc_breadth_adx_period": "Период ADX ширины рынка (14)",
+        "breadth_min_adx": 18.0,
+        "_desc_breadth_min_adx": "Порог трендовости монеты по ADX (18.0)",
+        "breadth_min_trending_coins": 3,
+        "_desc_breadth_min_trending_coins": "Мин. число трендовых монет (3)",
+        "breadth_defensive_multiplier": 0.5,
+        "_desc_breadth_defensive_multiplier": "Защитный множитель при слабой ширине (0.50)"
+    },
+    "portfolio_risk": {
+        "enabled": false,
+        "_desc_enabled": "Портфельный риск-контроллер сеток (true = активировать лимит однонаправленных сеток, кап открытого риска и funding-guard)",
+        "max_same_side_grids": 5,
+        "_desc_max_same_side_grids": "Максимум активных сеток в одном направлении LONG или SHORT (5 = паритет с Mario)",
+        "max_portfolio_risk_pct": 10.0,
+        "_desc_max_portfolio_risk_pct": "Макс. суммарный открытый стоп-риск всех сеток в % от equity (10.0 = 10%)",
+        "dd_throttle_enabled": false,
+        "_desc_dd_throttle_enabled": "Ступенчатый тормоз от просадки HWM капитала (false = выкл)",
+        "dd_tier1_pct": 15.0,
+        "_desc_dd_tier1_pct": "Порог просадки Tier 1 в % от HWM (15.0 = 15%)",
+        "dd_tier1_multiplier": 0.6,
+        "_desc_dd_tier1_multiplier": "Множитель сайза на Tier 1 (0.60)",
+        "dd_tier2_pct": 25.0,
+        "_desc_dd_tier2_pct": "Порог просадки Tier 2 в % от HWM (25.0 = 25%)",
+        "dd_tier2_multiplier": 0.35,
+        "_desc_dd_tier2_multiplier": "Множитель сайза на Tier 2 (0.35)",
+        "funding_guard_enabled": true,
+        "_desc_funding_guard_enabled": "true = резать сайз при перегретом 8h funding rate против стороны сетки",
+        "max_adverse_funding_pct": 0.05,
+        "_desc_max_adverse_funding_pct": "Порог неблагоприятного 8h funding в % от 100 (0.05 = 0.05%)",
+        "adverse_funding_multiplier": 0.5,
+        "_desc_adverse_funding_multiplier": "Множитель при перегретом фандинге (0.50)"
     },
     "zone_ratio": {
         "mode": "vpvr_profile",
@@ -99,15 +163,33 @@
             "unload_capital_share_pct": 60.0,
             "_desc_unload_capital_share_pct": "Доля капитала на разгрузку (%)",
             "accumulate_levels": [
-                {"offset_pct": 1.0, "volume_weight_pct": 20.0},
-                {"offset_pct": 2.62, "volume_weight_pct": 30.0},
-                {"offset_pct": 5.24, "volume_weight_pct": 50.0}
+                {
+                    "offset_pct": 1.0,
+                    "volume_weight_pct": 20.0
+                },
+                {
+                    "offset_pct": 2.62,
+                    "volume_weight_pct": 30.0
+                },
+                {
+                    "offset_pct": 5.24,
+                    "volume_weight_pct": 50.0
+                }
             ],
             "_desc_accumulate_levels": "Уровни закупки (для mode='custom_json')",
             "unload_levels": [
-                {"offset_pct": 1.0, "volume_weight_pct": 25.0},
-                {"offset_pct": 2.62, "volume_weight_pct": 35.0},
-                {"offset_pct": 5.24, "volume_weight_pct": 40.0}
+                {
+                    "offset_pct": 1.0,
+                    "volume_weight_pct": 25.0
+                },
+                {
+                    "offset_pct": 2.62,
+                    "volume_weight_pct": 35.0
+                },
+                {
+                    "offset_pct": 5.24,
+                    "volume_weight_pct": 40.0
+                }
             ],
             "_desc_unload_levels": "Уровни разгрузки (для mode='custom_json')"
         }

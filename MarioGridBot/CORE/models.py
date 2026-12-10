@@ -20,6 +20,7 @@ ExitReasonType = Literal[
     "EXTERNAL_CLOSE",
     "DESTRUCTIVE_RESET",
     "MANUAL_CLOSE",
+    "END_OF_SIM",
 ]
 
 
@@ -50,7 +51,7 @@ class Candle:
 
 @dataclass(frozen=True, slots=True)
 class MarkovSignalEvent:
-    """Направленный сигнал открытия сетки, сгенерированный индикатором Маркова."""
+    """Направленный сигнал открытия сетки, сгенерированный индикатором Маркова (полный паритет с Mario)."""
 
     symbol: str
     side: SideType
@@ -63,6 +64,11 @@ class MarkovSignalEvent:
     entry_atr: Optional[float]
     efficiency_ratio: Optional[float]
     diagnostics: Dict[str, Any] = field(default_factory=dict)
+    volatility_multiplier: float = 1.0
+
+    @property
+    def effective_size_multiplier(self) -> float:
+        return float(self.confidence_multiplier) * float(self.volatility_multiplier)
 
 
 @dataclass
@@ -205,6 +211,67 @@ class GridPositionState:
         if self.side == "LONG":
             return "BUY" if role == "ACCUMULATE" else "SELL"
         return "SELL" if role == "ACCUMULATE" else "BUY"
+
+    def worst_case_sl_risk_usd(self) -> float:
+        """Худший допустимый убыток открытой сетки до stop_loss_price (текущая поза + оставшиеся уровни добора)."""
+        if self.lifecycle == PositionLifecycleState.IDLE or self.stop_loss_price is None:
+            return 0.0
+        sl = float(self.stop_loss_price)
+        risk = 0.0
+        ep = self.avg_entry_price if self.avg_entry_price is not None else self.entry_price
+        if self.position_qty > 0.0 and ep is not None:
+            dist = (ep - sl) if self.side == "LONG" else (sl - ep)
+            if dist > 0.0:
+                risk += dist * self.position_qty
+        if self.cur_grid_index is not None:
+            for lvl in self.levels:
+                if self.expected_role_for_index(lvl.index) != "ACCUMULATE":
+                    continue
+                q = lvl.order_qty if lvl.order_qty > 0.0 else lvl.base_qty
+                if q <= 0.0:
+                    continue
+                dist = (lvl.price - sl) if self.side == "LONG" else (sl - lvl.price)
+                if dist > 0.0:
+                    risk += dist * q
+        return max(0.0, risk)
+
+    def apply_opened_grid(
+        self,
+        *,
+        fill_px: float,
+        fill_qty: float,
+        allocated_notional_usd: float,
+        grid_mode: str,
+        zone_ratio_mode: str,
+        unload_zone_ratio: float,
+        lower_price: float,
+        upper_price: float,
+        stop_loss_price: float,
+        anchor_index: int,
+        single_level_qty: float,
+        levels: List[GridLevelState],
+        entry_fee_usd: float,
+    ) -> None:
+        """Атомарно заполняет состояние открытой сетки после исполнения рыночного входа."""
+        self.lifecycle = PositionLifecycleState.PLACING_GRID
+        self.pending_entry = False
+        self.in_position = True
+        self.entry_price = fill_px
+        self.avg_entry_price = fill_px
+        self.position_qty = fill_qty
+        self.initial_entry_qty = fill_qty
+        self.allocated_notional_usd = allocated_notional_usd
+        self.grid_mode = grid_mode
+        self.zone_ratio_mode = zone_ratio_mode
+        self.unload_zone_ratio = unload_zone_ratio
+        self.lower_price = lower_price
+        self.upper_price = upper_price
+        self.stop_loss_price = stop_loss_price
+        self.anchor_index = anchor_index
+        self.cur_grid_index = anchor_index
+        self.single_level_qty = single_level_qty
+        self.levels = list(levels)
+        self.accrued_fees_usd += entry_fee_usd
 
     def reset_to_default(self, now_ts_ms: Optional[int] = None) -> None:
         """Полный сброс состояния стороны в канонический дефолт IDLE."""

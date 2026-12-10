@@ -35,6 +35,7 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
             "markov_grid_arith_vpvr.json",
             "markov_grid_arith_hybrid.json",
             "markov_grid_fibo_custom.json",
+            "markov_grid_arith_vpvr_mario_r15.json",
         ]
         for fname in expected_passports:
             p = StrictConfigLoader.load_strategy_passport(STRATEGIES_DIR / fname, "test_slot", slot_cfg)
@@ -42,6 +43,13 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
             self.assertAlmostEqual(p.markov.min_edge_ratio, 0.15, places=8)
             self.assertAlmostEqual(p.grid.arithmetic_step_ratio, 0.012, places=8)
             self.assertEqual(p.sizing.mode, "risk_parity_grid")
+            self.assertTrue(p.market_sentinel.enabled)
+            self.assertEqual(p.market_sentinel.benchmark_symbol, "BTCUSDT")
+            if fname == "markov_grid_arith_vpvr_mario_r15.json":
+                self.assertTrue(p.portfolio_risk.enabled)
+                self.assertEqual(p.portfolio_risk.max_same_side_grids, 5)
+                self.assertIsNone(p.portfolio_risk.max_portfolio_risk_ratio)
+                self.assertAlmostEqual(p.markov.vol_max_multiplier, 1.0, places=8)
 
     def test_missing_key_raises_key_error(self) -> None:
         app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
