@@ -160,7 +160,7 @@ class CycleFinalizer:
         now_ms = int(time.time() * 1000)
         opened_ms = state.opened_ts_ms if state.opened_ts_ms is not None else now_ms
         cycle_id = state.cycle_id or f"{sym}_{side}_{opened_ms}"
-        entry_px = state.entry_price if state.entry_price is not None else exit_px
+        entry_px = state.entry_price if state.entry_price is not None else exit_price
         alloc_usd = state.allocated_notional_usd if state.allocated_notional_usd is not None else 0.0
 
         pnl_data: Optional[Dict[str, float]] = None
