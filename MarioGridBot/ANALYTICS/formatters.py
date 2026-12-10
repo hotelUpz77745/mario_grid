@@ -1,0 +1,77 @@
+# Path: MarioGridBot/ANALYTICS/formatters.py
+# Role: HTML-форматтеры для Telegram-дашборда аналитики, статуса и карточек активных сеток
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List
+
+
+def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
+    """Компактное обновляемое табло аналитики (по образцу MarioBot)."""
+    start_b = float(state["start_balance_usd"])
+    cur_eq = float(state["current_equity_usd"])
+    peak_eq = max(float(state["peak_equity_usd"]), cur_eq, start_b)
+    peak_roi = ((peak_eq - start_b) / max(1e-9, start_b)) * 100.0
+    open_l = int(state["open_long_grids"])
+    open_s = int(state["open_short_grids"])
+    upd_ts = state.get("updated_ts_ms")
+    upd_str = (
+        datetime.fromtimestamp(float(upd_ts) / 1000.0, tz=timezone.utc).strftime("%H:%M:%S UTC")
+        if upd_ts
+        else "—"
+    )
+    ex_map = state.get("exit_reasons") or {}
+    ex_line = (
+        "\nВыходы: " + " | ".join(f"<code>{k}={v}</code>" for k, v in sorted(ex_map.items()))
+        if ex_map
+        else ""
+    )
+    return (
+        f"📊 <b>MarioGrid Analytics</b> (<code>{state['slot_id']}</code>)\n"
+        f"Паспорт: <code>{state['strategy_id']}</code>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"Старт: <code>${start_b:,.2f}</code> → Equity: <b>${cur_eq:,.2f}</b>\n"
+        f"Net PnL: <b>${state['net_pnl_usd']:+,.2f}</b> (<b>{state['roi_pct']:+.2f}%</b>)\n"
+        f"[Real: <code>${state['realized_pnl_usd']:+.2f}</code> | Float: <code>${state['unrealized_pnl_usd']:+.2f}</code>]\n"
+        f"🏆 ATH: <code>${peak_eq:,.2f}</code> (<code>{peak_roi:+.2f}%</code>) | MinEq: <code>${state['min_equity_usd']:,.2f}</code>\n"
+        f"MaxDD: <code>{state['max_drawdown_pct']:.2f}%</code> (<code>${state['max_drawdown_usd']:,.2f}</code>)\n"
+        f"Циклов: <b>{state['cycles_total']}</b> | WR: <b>{state['winrate_pct']:.1f}%</b> | PF: <b>{state['profit_factor']:.2f}</b>\n"
+        f"Сработок сетки (Ping-Pong): <b>{state['grid_fills_total']}</b>\n"
+        f"Комиссии: <code>-${abs(state['total_fees_usd']):,.2f}</code> | Funding: <code>${state['total_funding_usd']:+,.2f}</code>\n"
+        f"Активных сеток: <b>{open_l + open_s}</b> (<code>{open_l}L / {open_s}S</code>)"
+        f"{ex_line}\n"
+        f"🕒 <i>Обновлено: {upd_str}</i>"
+    )
+
+
+def format_active_grids_html(state: Dict[str, Any]) -> str:
+    """Подробная сводка по открытым сеткам и статистике по монетам."""
+    lines: List[str] = [f"🕸 <b>Активные сетки ({state['slot_id']})</b>"]
+    active = state.get("active_grids_detail") or []
+    if not active:
+        lines.append("<i>Активных сеток сейчас нет.</i>")
+    else:
+        for g in active:
+            emoji = "🟢" if g["side"] == "LONG" else "🔴"
+            tot = max(1, int(g["total_levels"]) - 1)
+            cur_idx = g["cur_grid_index"] if g["cur_grid_index"] is not None else "?"
+            lines.append(
+                f"\n{emoji} <b>{g['symbol']} {g['side']}</b> [<code>L{cur_idx}/{tot}</code> | lim: <code>{g['open_limits']}</code>]\n"
+                f"  Цена: <code>{g['cur_price']:.6g}</code> | Avg: <code>{g['avg_entry_price']}</code> | Qty: <code>{g['position_qty']}</code>\n"
+                f"  Диапазон: <code>{g['lower_price']} .. {g['upper_price']}</code> | SL: <code>{g['stop_loss_price']}</code>\n"
+                f"  Fills: <code>{g['grid_fills_count']}</code> | Float: <b>${g['unrealized_pnl_usd']:+.2f}</b>"
+            )
+
+    per_coin = state.get("per_coin") or {}
+    traded = [(sym, c) for sym, c in per_coin.items() if int(c.get("cycles", 0)) > 0]
+    if traded:
+        traded.sort(key=lambda item: float(item[1]["net_pnl_usd"]), reverse=True)
+        lines.append("\n🪙 <b>Итоги по монетам:</b>")
+        for sym, c in traded:
+            wr = (c["wins"] / c["cycles"] * 100.0) if c["cycles"] > 0 else 0.0
+            lines.append(
+                f"• <code>{sym}</code>: <b>${c['net_pnl_usd']:+.2f}</b> "
+                f"(циклов: {c['cycles']}, WR: {wr:.0f}%, fills: {c['grid_fills']}, SL: {c['sl_count']})"
+            )
+    return "\n".join(lines)
