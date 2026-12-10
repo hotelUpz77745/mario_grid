@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import dataclasses
 import datetime
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -28,6 +30,7 @@ from MarioGridBacktest.DATA.trade_source import (
     DayTickBatch,
     _iter_year_months,
     date_to_utc_start_ms,
+    load_benchmark_4h_from_1m_cache,
     load_funding_rates,
     load_specs_from_exchange_info_file,
 )
@@ -236,73 +239,94 @@ def load_mario_5y_benchmarks(mario_reports_dir: Path | str) -> List[Dict[str, An
     rdir = Path(mario_reports_dir)
     out: List[Dict[str, Any]] = []
 
+    def _pack(name: str, rec: Dict[str, Any], neg_fees: bool = False) -> Dict[str, Any]:
+        return {
+            "name": name, "end_equity_usd": float(rec["end_equity_usd"]), "net_pnl_usd": float(rec["net_pnl_usd"]),
+            "roi_pct": float(rec["roi_pct"]), "max_dd_pct": float(rec["max_dd_pct"]), "min_equity_usd": float(rec["min_equity_usd"]),
+            "trades": int(rec["trades"]), "wr_pct": float(rec["wr_pct"]), "pf": float(rec["pf"]),
+            "fees_usd": (-abs(float(rec["fees_usd"])) if neg_fees else float(rec["fees_usd"])),
+            "funding_usd": float(rec["funding_usd"]), "avg_trade_pnl_usd": float(rec.get("avg_trade_pnl_usd", 0.0)),
+            "avg_trade_roi_pct": float(rec.get("avg_trade_roi_pct", 0.0)), "hold_avg_h": float(rec.get("hold_avg_h", 0.0)),
+            "positive_months": str(rec["positive_months"]), "by_yr": dict(rec.get("by_yr", {})),
+        }
+
     a_path = rdir / "alpha14_final_metrics.json"
     if a_path.exists():
         rec = json.loads(a_path.read_text(encoding="utf-8")).get("5y_1k", {})
         if rec:
-            out.append(
-                {
-                    "name": "Mario Alpha14 R15 (5Y, risk 1.5%)",
-                    "end_equity_usd": float(rec["end_equity_usd"]),
-                    "net_pnl_usd": float(rec["net_pnl_usd"]),
-                    "roi_pct": float(rec["roi_pct"]),
-                    "max_dd_pct": float(rec["max_dd_pct"]),
-                    "min_equity_usd": float(rec["min_equity_usd"]),
-                    "trades": int(rec["trades"]),
-                    "wr_pct": float(rec["wr_pct"]),
-                    "pf": float(rec["pf"]),
-                    "fees_usd": -abs(float(rec["fees_usd"])),
-                    "funding_usd": float(rec["funding_usd"]),
-                    "positive_months": str(rec["positive_months"]),
-                    "by_yr": dict(rec.get("by_yr", {})),
-                }
-            )
-
+            out.append(_pack("Mario Alpha14 R15 (5Y, risk 1.5%)", rec, neg_fees=True))
     ev_path = rdir / "exit_variants_3passports_study.json"
     if ev_path.exists():
         variants = json.loads(ev_path.read_text(encoding="utf-8")).get("variants", {})
         for key, label in (("V2_PROFIT_TRAIL10", "Mario V2_PROFIT_TRAIL10 (5Y, reinv 12%)"), ("BASE", "Mario BASE (5Y, reinv 12%)")):
             rec = variants.get(key, {}).get("5y", {})
             if rec:
-                out.append(
-                    {
-                        "name": label,
-                        "end_equity_usd": float(rec["end_equity_usd"]),
-                        "net_pnl_usd": float(rec["net_pnl_usd"]),
-                        "roi_pct": float(rec["roi_pct"]),
-                        "max_dd_pct": float(rec["max_dd_pct"]),
-                        "min_equity_usd": float(rec["min_equity_usd"]),
-                        "trades": int(rec["trades"]),
-                        "wr_pct": float(rec["wr_pct"]),
-                        "pf": float(rec["pf"]),
-                        "fees_usd": float(rec["fees_usd"]),
-                        "funding_usd": float(rec["funding_usd"]),
-                        "positive_months": str(rec["positive_months"]),
-                        "by_yr": dict(rec.get("by_yr", {})),
-                    }
-                )
+                out.append(_pack(label, rec))
     return out
 
 
-def build_5y_champion_variants(base: StrategyPassport) -> List[StrategyPassport]:
-    """5 профилей сайзинга единственного чемпиона markov_grid_arith_vpvr_er25_hedge для честного сравнения 5Y."""
-    sz_cap1000 = dataclasses.replace(base.sizing, mode="risk_parity_grid", risk_per_trade_equity_ratio=0.025, risk_min_notional_usd=150.0, risk_max_notional_usd=1000.0, risk_apply_multipliers=True)
-    sz_r25_nc = dataclasses.replace(sz_cap1000, risk_max_notional_usd=1_000_000.0)
-    sz_r15_nc = dataclasses.replace(sz_r25_nc, risk_per_trade_equity_ratio=0.015, risk_min_notional_usd=60.0)
-    sz_r10_nc = dataclasses.replace(sz_r25_nc, risk_per_trade_equity_ratio=0.010, risk_min_notional_usd=60.0)
-    sz_reinv15 = dataclasses.replace(base.sizing, mode="reinvest", reinvest_notional_equity_ratio=0.15, reinvest_apply_multipliers=True)
+def build_5y_atr_variants(runner: TickBacktestRunner, study_round: int) -> List[StrategyPassport]:
+    """Строит набор вариантов для 5Y ATR-исследования (Mario-scale risk=1.5% без потолка для честного сравнения)."""
+    p_map = {p.strategy_id: p for p in runner.build_passports()}
+    base = p_map["atr_grid_cap15_curpx_r3d"]
+    sz_r15 = dataclasses.replace(
+        base.sizing, mode="risk_parity_grid", risk_per_trade_equity_ratio=0.015,
+        risk_min_notional_usd=60.0, risk_max_notional_usd=1_000_000.0, risk_apply_multipliers=True,
+    )
 
-    specs = [
-        ("Champ_cap1000_r25_live", sz_cap1000),
-        ("Champ_comp_r25_nocap", sz_r25_nc),
-        ("Champ_comp_r15_nocap", sz_r15_nc),
-        ("Champ_comp_r10_nocap", sz_r10_nc),
-        ("Champ_reinv15_nocap", sz_reinv15),
+    if study_round == 1:
+        specs = [
+            ("R1_cap15_curpx_r3d", p_map["atr_grid_cap15_curpx_r3d"]),
+            ("R1_cap15_entry_r3d", p_map["atr_grid_cap15_entry_r3d"]),
+            ("R1_widen_curpx_r3d", p_map["atr_grid_widen_curpx_r3d"]),
+            ("R1_strict_curpx_r3d", p_map["atr_grid_strict_curpx_r3d"]),
+            ("R1_cap20_curpx_r3d", dataclasses.replace(base, grid=dataclasses.replace(base.grid, max_sl_span_ratio=0.20))),
+            ("R1_cap15_no_rebuild", dataclasses.replace(base, grid=dataclasses.replace(base.grid, rebuild_interval_days=None))),
+            ("R1_cap15_noratchet", dataclasses.replace(base, grid=dataclasses.replace(base.grid, sl_ratchet_only=False))),
+        ]
+        return [dataclasses.replace(p, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz_r15) for sid, p in specs]
+
+    if study_round == 2:
+        ms_on = dataclasses.replace(base.market_sentinel, enabled=True)
+        g = base.grid
+        r2_specs = [
+            ("R2_4x8_r3d_s15", dataclasses.replace(g, sl_atr_mult=4.0, tp_atr_mult=8.0, target_step_ratio=0.015, max_sl_span_ratio=0.25), base.market_sentinel),
+            ("R2_4x12_r3d_s15", dataclasses.replace(g, sl_atr_mult=4.0, tp_atr_mult=12.0, target_step_ratio=0.015, max_sl_span_ratio=0.25), base.market_sentinel),
+            ("R2_5x15_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=15.0, target_step_ratio=0.020, max_sl_span_ratio=0.30), base.market_sentinel),
+            ("R2_5x20_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=20.0, target_step_ratio=0.020, max_sl_span_ratio=0.30), base.market_sentinel),
+            ("R2_6x18_r3d_s20", dataclasses.replace(g, sl_atr_mult=6.0, tp_atr_mult=18.0, target_step_ratio=0.020, max_sl_span_ratio=0.35), base.market_sentinel),
+            ("R2_5x15_noreb_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=15.0, target_step_ratio=0.020, max_sl_span_ratio=0.30, rebuild_interval_days=None), base.market_sentinel),
+            ("R2_5x15_oneway_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=15.0, target_step_ratio=0.020, max_sl_span_ratio=0.30, rebuy_on_unload_fill=False), base.market_sentinel),
+            ("R2_5x15_r7d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=15.0, target_step_ratio=0.020, max_sl_span_ratio=0.30, rebuild_interval_days=7), base.market_sentinel),
+            ("R2_5x15_r3d_btcON", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=15.0, target_step_ratio=0.020, max_sl_span_ratio=0.30), ms_on),
+        ]
+        return [
+            dataclasses.replace(base, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz_r15, grid=gr, market_sentinel=ms)
+            for sid, gr, ms in r2_specs
+        ]
+
+    if study_round == 3:
+        g = base.grid
+        r3_specs = [
+            ("R3_5x20_r3d_s10", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=20.0, target_step_ratio=0.010, max_sl_span_ratio=0.30)),
+            ("R3_5x20_r3d_s15", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=20.0, target_step_ratio=0.015, max_sl_span_ratio=0.30)),
+            ("R3_5x25_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=25.0, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
+            ("R3_5x30_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=30.0, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
+            ("R3_45x225_r3d_s20", dataclasses.replace(g, sl_atr_mult=4.5, tp_atr_mult=22.5, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
+            ("R3_5x25_r3d_s25", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=25.0, target_step_ratio=0.025, max_sl_span_ratio=0.30)),
+            ("R3_5x25_r4d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=25.0, target_step_ratio=0.020, max_sl_span_ratio=0.30, rebuild_interval_days=4)),
+        ]
+        return [dataclasses.replace(base, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz_r15, grid=gr) for sid, gr in r3_specs]
+
+    # Round 4: Финалисты для строгого IS (3Y) / OOS (2Y) сплита (+ контроль One-Way на 5:30)
+    g = base.grid
+    r4_specs = [
+        ("F_5x20_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=20.0, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
+        ("F_5x25_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=25.0, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
+        ("F_5x30_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=30.0, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
+        ("F_5x30_oneway_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=30.0, target_step_ratio=0.020, max_sl_span_ratio=0.30, rebuy_on_unload_fill=False)),
     ]
-    return [
-        dataclasses.replace(base, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz)
-        for sid, sz in specs
-    ]
+    return [dataclasses.replace(base, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz_r15, grid=gr) for sid, gr in r4_specs]
 
 
 def _yearly_pnl_from_monthly(monthly: Dict[str, float]) -> Dict[str, float]:
@@ -326,7 +350,7 @@ def _save_5y_png(eq_series: Dict[str, List[Tuple[int, float]]], png_path: Path, 
     fig, ax = plt.subplots(figsize=(12, 6), dpi=130)
     fig.patch.set_facecolor("#0f1419")
     ax.set_facecolor("#151c24")
-    palette = ["#26a69a", "#42a5f5", "#ffca28", "#ab47bc", "#ef5350"]
+    palette = ["#26a69a", "#42a5f5", "#ffca28", "#ab47bc", "#ef5350", "#66bb6a", "#ffa726"]
     for idx, (sid, pts) in enumerate(eq_series.items()):
         if not pts:
             continue
@@ -342,8 +366,8 @@ def _save_5y_png(eq_series: Dict[str, List[Tuple[int, float]]], png_path: Path, 
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
     fig.autofmt_xdate()
     ax.legend(facecolor="#151c24", edgecolor="#37474f", labelcolor="#eceff1", fontsize=9)
-    for spine in ax.spines.values():
-        spine.set_color("#37474f")
+    for sp in ax.spines.values():
+        sp.set_color("#37474f")
     fig.tight_layout()
     fig.savefig(png_path, facecolor=fig.get_facecolor())
     plt.close(fig)
@@ -378,102 +402,114 @@ class Intrabar1mBacktestRunner(TickBacktestRunner):
         slot.refresh_triggers(symbols, sym_idx)
 
 
-async def run_5y(start_date: str, end_date: str, warmup_days: int) -> None:
-    t0 = time.perf_counter()
-    bt_dir = Path(__file__).resolve().parent
-    runner = Intrabar1mBacktestRunner(bt_dir)
-    base_p = runner.build_passports(["markov_grid_arith_vpvr_er25_hedge"])[0]
-    variants = build_5y_champion_variants(base_p)
+def _run_single_variant_sync(
+    args_tuple: Tuple[str, str, int, StrategyPassport, Path]
+) -> Tuple[Dict[str, Any], List[Tuple[int, float]], int, int]:
+    """Изолированный воркер для одного паспорта (собственный чистый JIT-коридор + параллельное использование ядер CPU)."""
+    os.environ["MARIOGRID_SILENT"] = "1"
+    start_date, end_date, warmup_days, variant, bt_dir = args_tuple
+    return asyncio.run(_run_single_variant_async(start_date, end_date, warmup_days, variant, bt_dir))
 
+
+async def _run_single_variant_async(
+    start_date: str, end_date: str, warmup_days: int, variant: StrategyPassport, bt_dir: Path
+) -> Tuple[Dict[str, Any], List[Tuple[int, float]], int, int]:
+    runner = Intrabar1mBacktestRunner(bt_dir)
     ds = runner.cfg["data_sources"]
     ex_cfg = runner.cfg["execution"]
     sim_cfg = SimExecutionConfig.from_dict(ex_cfg)
     min_notional_safety = float(ex_cfg["min_notional_safety_pct"]) / 100.0
     dirs = [Path(d) for d in ds["warmup_1m_dirs"] if Path(d).exists()]
     specs = load_specs_from_exchange_info_file(ds["specs_file"])
-    symbols = tuple(base_p.symbols)
+    symbols = tuple(variant.symbols)
 
     test_start_ms = date_to_utc_start_ms(start_date)
     test_end_ms = date_to_utc_start_ms(end_date) + DAY_MS
     warmup_start_ms = test_start_ms - warmup_days * DAY_MS
 
-    slots = [runner._build_slot(p, sim_cfg, specs, min_notional_safety) for p in variants]
+    sl = runner._build_slot(variant, sim_cfg, specs, min_notional_safety)
     warmup_bars = load_warmup_4h_graceful(dirs, symbols, warmup_start_ms, test_start_ms)
     raw_funding = load_funding_rates(ds["funding_dir"], symbols, test_start_ms, test_end_ms)
     funding_by_day = _group_funding_by_day(symbols, test_start_ms, test_end_ms, None, raw_funding)
+
+    bench_test_map: Optional[Dict[int, Candle]] = None
+    if variant.market_sentinel.enabled and variant.market_sentinel.btc_sentiment_enabled:
+        btc_all = load_benchmark_4h_from_1m_cache(ds["warmup_1m_dirs"], "BTCUSDT", warmup_start_ms, test_end_ms)
+        for bc in btc_all:
+            if bc.close_ts_ms <= test_start_ms:
+                sl.market_sentinel.update_benchmark(bc)
+        bench_test_map = {int(c.close_ts_ms): c for c in btc_all if c.close_ts_ms > test_start_ms}
 
     last_prices_arr = np.zeros(len(symbols), dtype=np.float64)
     for col, sym in enumerate(symbols):
         w_list = warmup_bars.get(sym, [])
         if w_list:
             last_prices_arr[col] = float(w_list[-1].close)
-        for sl in slots:
             for c in w_list:
                 sl.aggregator.record_closed_candle(c)
                 sl.markov_engine.update_and_evaluate(sym, c)
-            if w_list:
-                sl.broker.update_price(sym, w_list[-1].close)
-                sl.fsm.on_price_tick(sym, w_list[-1].close)
-    for sl in slots:
-        sl.metrics.record_equity_point(test_start_ms, sl.fsm.get_equity_usd())
+            sl.broker.update_price(sym, w_list[-1].close)
+            sl.fsm.on_price_tick(sym, w_list[-1].close)
+    sl.metrics.record_equity_point(test_start_ms, sl.fsm.get_equity_usd())
 
     months = _iter_year_months(test_start_ms, test_end_ms)
     total_ticks = 0
     total_days = 0
-    runner.logger.info(
-        f"Starting 5Y 1m-intrabar Lockstep backtest {start_date}..{end_date} ({len(months)} months, {len(symbols)} symbols, {len(slots)} variants)"
-    )
-
-    for idx_m, ym in enumerate(months, start=1):
-        day_batches = load_month_day_batches_1m(dirs, symbols, ym, test_start_ms, test_end_ms)
-        for batch in day_batches:
-            n_t = await runner.process_day_batch(
-                batch=batch,
-                slots=slots,
-                last_prices_arr=last_prices_arr,
+    for ym in months:
+        for batch in load_month_day_batches_1m(dirs, symbols, ym, test_start_ms, test_end_ms):
+            total_ticks += await runner.process_day_batch(
+                batch=batch, slots=[sl], last_prices_arr=last_prices_arr,
                 day_funding_events=funding_by_day.get(batch.day_start_ms, []),
-                precompiled_signals=None,
-                bench_bars_by_close=None,
-                use_jit=True,
-                raw_mode=False,
+                precompiled_signals=None, bench_bars_by_close=bench_test_map, use_jit=True, raw_mode=False,
             )
-            total_ticks += n_t
             total_days += 1
-        if idx_m == 1 or idx_m % 12 == 0 or idx_m == len(months):
-            lead = max(slots, key=lambda s: s.fsm.get_equity_usd())
-            runner.logger.info(
-                f"Month {idx_m:2d}/{len(months)} ({ym}) | days={total_days} ticks={total_ticks:,} | "
-                f"leader={lead.passport.strategy_id} eq=${lead.fsm.get_equity_usd():,.2f} (dd={lead.metrics.max_dd_pct:.1f}%) | {time.perf_counter()-t0:.1f}s"
-            )
 
-    open_before_close = {sl.passport.strategy_id: sl.fsm.count_active_grids() for sl in slots}
-    await runner._close_open_grids_end_of_sim(slots, test_end_ms)
+    open_before = sl.fsm.count_active_grids()
+    await runner._close_open_grids_end_of_sim([sl], test_end_ms)
+    sl.metrics.record_equity_point(test_end_ms, sl.fsm.get_equity_usd())
+    sm = sl.metrics.build_summary(
+        end_equity_usd=sl.fsm.get_equity_usd(), realized_balance_usd=sl.fsm.realized_balance_usd,
+        open_grids_count=open_before, total_ticks_scanned=total_ticks,
+        event_ticks_processed=sl.event_ticks, period_days=total_days,
+    )
+    sm["cagr_pct"] = round(_calc_cagr(1000.0, float(sm["end_equity_usd"]), total_days), 2)
+    sm["calmar_roi_dd"] = round(float(sm["roi_pct"]) / float(sm["max_dd_pct"]), 2) if float(sm["max_dd_pct"]) > 0 else 0.0
+    sm["geom_calmar"] = round(float(sm["cagr_pct"]) / float(sm["max_dd_pct"]), 2) if float(sm["max_dd_pct"]) > 0 else 0.0
+    sm["by_yr"] = _yearly_pnl_from_monthly(sm["monthly_pnl_usd"])
+    m_sum = sum(float(v) for v in sm["monthly_pnl_usd"].values())
+    c_sum = sum(float(v["net_pnl_usd"]) for v in sm["per_coin"].values())
+    realized_net = float(sm["realized_balance_usd"]) - 1000.0
+    if abs(m_sum - realized_net) > 0.50 or abs(c_sum - realized_net) > 0.50:
+        raise AssertionError(f"Accounting mismatch {sm['strategy_id']}: realized={realized_net:.2f}, m={m_sum:.2f}, c={c_sum:.2f}")
+    return sm, list(sl.metrics.equity_points), total_ticks, total_days
 
+
+async def run_5y(
+    start_date: str, end_date: str, warmup_days: int, study_round: int = 1,
+    custom_variants: Optional[List[StrategyPassport]] = None, tag: Optional[str] = None, workers: int = 4,
+) -> List[Dict[str, Any]]:
+    t0 = time.perf_counter()
+    bt_dir = Path(__file__).resolve().parent
+    runner = Intrabar1mBacktestRunner(bt_dir)
+    variants = custom_variants if custom_variants is not None else build_5y_atr_variants(runner, study_round)
+    ds = runner.cfg["data_sources"]
+    months = _iter_year_months(date_to_utc_start_ms(start_date), date_to_utc_start_ms(end_date) + DAY_MS)
+    max_w = max(1, min(int(workers), len(variants)))
+    print(f"Starting 5Y ATR-Grid R{study_round} ({start_date}..{end_date}, {len(months)}M, {len(variants)} variants, workers={max_w})", flush=True)
+
+    tasks_args = [(start_date, end_date, warmup_days, v, bt_dir) for v in variants]
     summaries: List[Dict[str, Any]] = []
     eq_series: Dict[str, List[Tuple[int, float]]] = {}
-    for sl in slots:
-        sl.metrics.record_equity_point(test_end_ms, sl.fsm.get_equity_usd())
-        sm = sl.metrics.build_summary(
-            end_equity_usd=sl.fsm.get_equity_usd(),
-            realized_balance_usd=sl.fsm.realized_balance_usd,
-            open_grids_count=open_before_close[sl.passport.strategy_id],
-            total_ticks_scanned=total_ticks,
-            event_ticks_processed=sl.event_ticks,
-            period_days=total_days,
-        )
-        sm["cagr_pct"] = round(_calc_cagr(1000.0, float(sm["end_equity_usd"]), total_days), 2)
-        sm["calmar_roi_dd"] = round(float(sm["roi_pct"]) / float(sm["max_dd_pct"]), 2) if float(sm["max_dd_pct"]) > 0 else 0.0
-        sm["geom_calmar"] = round(float(sm["cagr_pct"]) / float(sm["max_dd_pct"]), 2) if float(sm["max_dd_pct"]) > 0 else 0.0
-        sm["by_yr"] = _yearly_pnl_from_monthly(sm["monthly_pnl_usd"])
-        m_sum = sum(float(v) for v in sm["monthly_pnl_usd"].values())
-        c_sum = sum(float(v["net_pnl_usd"]) for v in sm["per_coin"].values())
-        realized_net = float(sm["realized_balance_usd"]) - 1000.0
-        if abs(m_sum - realized_net) > 0.50 or abs(c_sum - realized_net) > 0.50:
-            raise AssertionError(
-                f"Accounting mismatch {sm['strategy_id']}: realized_net={realized_net:.2f}, m={m_sum:.2f}, c={c_sum:.2f}"
-            )
+    total_ticks, total_days = 0, 0
+    if max_w == 1:
+        results = [_run_single_variant_sync(a) for a in tasks_args]
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=max_w) as pool:
+            results = list(pool.map(_run_single_variant_sync, tasks_args))
+    for sm, pts, n_t, n_d in results:
         summaries.append(sm)
-        eq_series[sl.passport.strategy_id] = list(sl.metrics.equity_points)
+        eq_series[sm["strategy_id"]] = pts
+        total_ticks, total_days = n_t, n_d
 
     elapsed = round(time.perf_counter() - t0, 2)
     mario_5y = load_mario_5y_benchmarks(ds["mario_reports_dir"])
@@ -484,60 +520,64 @@ async def run_5y(start_date: str, end_date: str, warmup_days: int) -> None:
 
     rdir = (bt_dir / str(runner.cfg["paths"]["reports_dir"])).resolve()
     rdir.mkdir(parents=True, exist_ok=True)
-    prefix = "fiveyear_champion_vs_mario"
+    prefix = tag or f"fiveyear_atr_r{study_round}"
     atomic_write_json(
         rdir / f"{prefix}.json",
-        {
-            "period": {"start_date": start_date, "end_date": end_date, "days": total_days, "months": len(months)},
-            "total_4pt_ticks": total_ticks,
-            "elapsed_sec": elapsed,
-            "mariogrid_5y": summaries,
-            "mario_5y_benchmarks": mario_5y,
-        },
+        {"period": {"start_date": start_date, "end_date": end_date, "days": total_days, "months": len(months)},
+         "total_4pt_ticks": total_ticks, "elapsed_sec": elapsed, "mariogrid_5y": summaries, "mario_5y_benchmarks": mario_5y},
     )
-    _save_5y_png(eq_series, rdir / f"{prefix}.png", f"MarioGrid Champion 5Y Equity ({start_date} .. {end_date}, log scale)")
+    _save_5y_png(eq_series, rdir / f"{prefix}.png", f"MarioGrid ATR-Range R{study_round} ({start_date} .. {end_date}, log)")
 
     md_lines = [
-        f"# MarioGrid Champion 5-Year Backtest vs Mario ({start_date} .. {end_date})",
+        f"# MarioGrid ATR-Range 5Y Study R{study_round} vs Mario Forecast ({start_date} .. {end_date})",
         "",
-        f"- **Паспорт:** `markov_grid_arith_vpvr_er25_hedge.json` | **Окно:** `{start_date} .. {end_date}` (`{total_days}` дн., `{len(months)}` мес., старт `$1,000`)",
-        f"- **Данные:** 1m OHLCV (`4pt` консервативная траектория `O->L->H->C / O->H->L->C`, `{total_ticks:,}` синтетических тиков) + реальный 8h Funding Rate из read-only кэша `Mario` | **Время:** `{elapsed:.1f}s`",
+        "## 1. Сводная таблица (старт `$1,000`, 14 монет, risk 1.5%, 8h funding)",
         "",
-        "## 1. Сводная таблица (5 лет, старт `$1,000`, 14 монет)",
-        "",
-        "| Стратегия | End Eq (`$`) | ROI% | CAGR% | MaxDD% | Calmar (ROI/DD) | Geom Calmar | MinEq (`$`) | Циклов/Сделок | WR% | PF | Fees (`$`) | Funding (`$`) | +Мес |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        "| Стратегия | End Eq | ROI% | CAGR% | MaxDD% | Calmar | GeomC | Циклов | WR% | PF | Fees | Fund | +Мес |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ]
     for s in summaries:
         md_lines.append(
             f"| **{s['strategy_id']}** | `${s['end_equity_usd']:,.2f}` | `{s['roi_pct']:+.1f}%` | `{s['cagr_pct']:+.1f}%` | "
-            f"`{s['max_dd_pct']:.2f}%` | `{s['calmar_roi_dd']:.2f}` | `{s['geom_calmar']:.2f}` | `${s['min_equity_usd']:,.2f}` | "
-            f"`{s['cycles']}` | `{s['wr_pct']:.1f}%` | `{s['pf']:.2f}` | `${s['fees_usd']:+,.0f}` | `${s['funding_usd']:+,.0f}` | `{s['positive_months']}` |"
+            f"`{s['max_dd_pct']:.1f}%` | `{s['calmar_roi_dd']:.2f}` | `{s['geom_calmar']:.2f}` | `{s['cycles']}` | "
+            f"`{s['wr_pct']:.1f}%` | `{s['pf']:.2f}` | `${s['fees_usd']:+,.0f}` | `${s['funding_usd']:+,.0f}` | `{s['positive_months']}` |"
         )
     for b in mario_5y:
         md_lines.append(
             f"| *{b['name']}* | `${b['end_equity_usd']:,.2f}` | `{b['roi_pct']:+.1f}%` | `{b['cagr_pct']:+.1f}%` | "
-            f"`{b['max_dd_pct']:.2f}%` | `{b['calmar_roi_dd']:.2f}` | `{b['geom_calmar']:.2f}` | `${b['min_equity_usd']:,.2f}` | "
-            f"`{b['trades']}` | `{b['wr_pct']:.1f}%` | `{b['pf']:.2f}` | `${b['fees_usd']:+,.0f}` | `${b['funding_usd']:+,.0f}` | `{b['positive_months']}` |"
+            f"`{b['max_dd_pct']:.1f}%` | `{b['calmar_roi_dd']:.2f}` | `{b['geom_calmar']:.2f}` | `{b['trades']}` | "
+            f"`{b['wr_pct']:.1f}%` | `{b['pf']:.2f}` | `${b['fees_usd']:+,.0f}` | `${b['funding_usd']:+,.0f}` | `{b['positive_months']}` |"
         )
 
-    md_lines.extend(["", "## 2. Погодовой PnL (`$`, 2021–2026)", "", "| Стратегия | 2021 | 2022 | 2023 | 2024 | 2025 | 2026 |", "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"])
+    md_lines.extend([
+        "", "## 2. Cycle Edge & Декомпозиция Trend vs Ping-Pong", "",
+        "| Стратегия | Avg Cyc `$` | Avg ROI% | Avg R | Payoff | Hold h | Reb | Dir Gross `$` | PP Micro `$` | Extra Fee `$` | Net PP Alpha `$` |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
     for s in summaries:
-        yr = s["by_yr"]
         md_lines.append(
-            f"| **{s['strategy_id']}** | " + " | ".join(f"`${yr.get(y, 0.0):+,.0f}`" for y in ("2021", "2022", "2023", "2024", "2025", "2026")) + " |"
+            f"| **{s['strategy_id']}** | `${s['avg_cycle_pnl_usd']:+.2f}` | `{s['avg_cycle_roi_pct']:+.2f}%` | `{s['avg_r_multiple']:+.3f}R` | "
+            f"`{s['payoff_ratio']:.2f}` | `{s['hold_avg_h']:.1f}h` | `{s['rebuilds_total']}` | `${s['directional_gross_usd']:+,.0f}` | "
+            f"`${s['pingpong_micro_gross_usd']:+,.0f}` | `${s['extra_grid_fees_usd']:+,.0f}` | `${s['net_pingpong_alpha_usd']:+,.0f}` |"
         )
     for b in mario_5y:
-        yr = b["by_yr"]
         md_lines.append(
-            f"| *{b['name']}* | " + " | ".join(f"`${float(yr.get(y, 0.0)):+,.0f}`" for y in ("2021", "2022", "2023", "2024", "2025", "2026")) + " |"
+            f"| *{b['name']}* | `${b['avg_trade_pnl_usd']:+.2f}` | `{b['avg_trade_roi_pct']:+.2f}%` | `—` | `—` | `{b['hold_avg_h']:.1f}h` | `0` | `—` | `0` | `0` | `0` |"
         )
+
+    md_lines.extend(["", "## 3. Погодовой PnL (`$`)", "", "| Стратегия | 2021 | 2022 | 2023 | 2024 | 2025 | 2026 |", "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"])
+    for s in summaries:
+        yr = s["by_yr"]
+        md_lines.append(f"| **{s['strategy_id']}** | " + " | ".join(f"`${yr.get(y, 0.0):+,.0f}`" for y in ("2021", "2022", "2023", "2024", "2025", "2026")) + " |")
+    for b in mario_5y:
+        yr = b["by_yr"]
+        md_lines.append(f"| *{b['name']}* | " + " | ".join(f"`${float(yr.get(y, 0.0)):+,.0f}`" for y in ("2021", "2022", "2023", "2024", "2025", "2026")) + " |")
 
     md_path = rdir / f"{prefix}.md"
     md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-
     print("\n" + "\n".join(md_lines))
-    print(f"\nAccounting invariant check: PASSED | Saved: {md_path}")
+    print(f"\nAccounting invariant: PASSED | Elapsed: {elapsed:.1f}s | Saved: {md_path}")
+    return summaries
 
 
 if __name__ == "__main__":
@@ -545,5 +585,8 @@ if __name__ == "__main__":
     ap.add_argument("--start", type=str, default="2021-11-01")
     ap.add_argument("--end", type=str, default="2026-11-18")
     ap.add_argument("--warmup-days", type=int, default=61)
+    ap.add_argument("--round", type=int, default=1)
+    ap.add_argument("--tag", type=str, default=None)
+    ap.add_argument("--workers", type=int, default=4)
     args = ap.parse_args()
-    asyncio.run(run_5y(args.start, args.end, args.warmup_days))
+    asyncio.run(run_5y(args.start, args.end, args.warmup_days, study_round=args.round, tag=args.tag, workers=args.workers))

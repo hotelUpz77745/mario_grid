@@ -78,6 +78,12 @@ class MarkovSignalEngine:
         tr = self._atrs.get(symbol.upper().strip())
         return tr.value if tr is not None else None
 
+    def update_atr_only(self, symbol: str, candle: Candle) -> Optional[float]:
+        """O(1) обновление только ATR (используется при чтении прекомпилированных сигналов Маркова для ребилдов)."""
+        sym = symbol.upper().strip()
+        self._ensure_symbol_trackers(sym)
+        return self._atrs[sym].update(candle)
+
     def get_last_scan(self, symbol: str) -> Optional[Dict[str, Any]]:
         return self._last_scan.get(symbol.upper().strip())
 

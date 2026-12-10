@@ -10,38 +10,22 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.config_loader import StrategyPassport
 from MarioGridBot.CORE.events import (
-    DomainEvent,
-    GridClosedEvent,
-    GridOpenedEvent,
-    OrderTradeUpdateEvent,
-    OrphanCleanedEvent,
-    PositionUpdateEvent,
+    DomainEvent, GridClosedEvent, GridOpenedEvent, OrderTradeUpdateEvent, OrphanCleanedEvent, PositionUpdateEvent,
 )
 from MarioGridBot.CORE.FSM.cycle_finalizer import CycleFinalizer
 from MarioGridBot.CORE.FSM.grid_order_executor import GridOrderExecutor
-from MarioGridBot.CORE.GRID.grid_builder import BaseGridBuilder, GridBlueprint
+from MarioGridBot.CORE.GRID.grid_builder import AtrRangeGridBuilder, GridBlueprint
+from MarioGridBot.CORE.GRID.grid_rebuilder import GridRangeRebuilder
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
-from MarioGridBot.CORE.GRID.zone_ratio_resolver import BaseZoneRatioResolver
 from MarioGridBot.CORE.MARKOV.market_sentinel import MarketSentinel
 from MarioGridBot.CORE.MARKOV.portfolio_risk_guard import PortfolioRiskGuard
 from MarioGridBot.CORE.models import (
-    Candle,
-    CycleRecord,
-    ExitReasonType,
-    GridLevelState,
-    GridPositionState,
-    MarkovSignalEvent,
-    OrderSideType,
-    PositionLifecycleState,
-    SideType,
+    Candle, CycleRecord, ExitReasonType, GridLevelState, GridPositionState,
+    MarkovSignalEvent, OrderSideType, PositionLifecycleState, SideType,
 )
 from MarioGridBot.CORE.ports import (
-    AnalyticsPort,
-    DomainEventSink,
-    ExchangeBrokerPort,
-    IncomeCollectorPort,
-    RuntimeStateStorePort,
+    AnalyticsPort, DomainEventSink, ExchangeBrokerPort, IncomeCollectorPort, RuntimeStateStorePort,
 )
 from MarioGridBot.CORE.spec_manager import SpecManager
 
@@ -60,8 +44,7 @@ class PositionLifecycleFSM:
         broker: ExchangeBrokerPort,
         spec_manager: SpecManager,
         runtime_store: RuntimeStateStorePort,
-        zone_resolver: BaseZoneRatioResolver,
-        grid_builder: BaseGridBuilder,
+        grid_builder: AtrRangeGridBuilder,
         grid_validator: GridValidator,
         topology_healer: GridTopologyHealer,
         analytics: Optional[AnalyticsPort],
@@ -73,15 +56,18 @@ class PositionLifecycleFSM:
         clock_ms: Optional[Callable[[], int]] = None,
         market_sentinel: Optional[MarketSentinel] = None,
         portfolio_risk_guard: Optional[PortfolioRiskGuard] = None,
+        grid_rebuilder: Optional[GridRangeRebuilder] = None,
     ):
         self.passport = passport
         self.broker = broker
         self.spec_manager = spec_manager
         self.runtime_store = runtime_store
-        self.zone_resolver = zone_resolver
         self.grid_builder = grid_builder
         self.grid_validator = grid_validator
         self.healer = topology_healer
+        self.rebuilder = grid_rebuilder or GridRangeRebuilder(
+            passport.grid, spec_manager, grid_validator.min_notional_safety_ratio, qty_zero_epsilon
+        )
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self.executor = GridOrderExecutor(broker, clock_ms=self._clock_ms)
         self.analytics = analytics
@@ -104,16 +90,9 @@ class PositionLifecycleFSM:
         self._finalized_cycle_ids: set[str] = set()
         self._last_pos_event_ms: Dict[tuple[str, SideType], int] = {}
         self.finalizer = CycleFinalizer(
-            slot_id=passport.slot_id,
-            broker=broker,
-            income_collector=income_collector,
-            qty_zero_epsilon=qty_zero_epsilon,
-            taker_fee_rate=taker_fee_rate,
-            default_grid_mode=passport.grid.mode,
-            default_zone_mode=passport.zone_ratio.mode,
-            spec_manager=spec_manager,
-            liquidation_retry_delay_sec=liquidation_retry_delay_sec,
-            clock_ms=self._clock_ms,
+            passport.slot_id, broker, income_collector, qty_zero_epsilon, taker_fee_rate,
+            passport.grid.mode, passport.grid.atr_cap_mode, spec_manager,
+            liquidation_retry_delay_sec=liquidation_retry_delay_sec, clock_ms=self._clock_ms,
         )
 
     def _lock(self, symbol: str) -> asyncio.Lock:
@@ -130,18 +109,15 @@ class PositionLifecycleFSM:
             self.last_prices[symbol.upper().strip()] = float(price)
 
     def count_active_grids(self) -> int:
-        return sum(
-            1 for pair in self.states.values() for st in pair.values() if st.lifecycle != PositionLifecycleState.IDLE
-        )
+        return sum(1 for pair in self.states.values() for st in pair.values() if st.lifecycle != PositionLifecycleState.IDLE)
 
     def get_active_states(self) -> List[GridPositionState]:
-        out: List[GridPositionState] = []
-        for sym in sorted(self.states.keys()):
-            for side in ("LONG", "SHORT"):
-                st = self.states[sym][side]  # type: ignore[index]
-                if st.lifecycle != PositionLifecycleState.IDLE:
-                    out.append(st)
-        return out
+        return [
+            self.states[sym][side]  # type: ignore[index]
+            for sym in sorted(self.states.keys())
+            for side in ("LONG", "SHORT")
+            if self.states[sym][side].lifecycle != PositionLifecycleState.IDLE  # type: ignore[index]
+        ]
 
     def calc_unrealized_pnl_usd(self) -> float:
         total = 0.0
@@ -214,6 +190,32 @@ class PositionLifecycleFSM:
         self._commit_finalized_record_locked(state, rec)
         return True
 
+    async def _close_side_locked(
+        self,
+        state: GridPositionState,
+        ref_px: float,
+        reason: ExitReasonType,
+        detail: str,
+        is_edge: bool = False,
+    ) -> bool:
+        state.lifecycle = PositionLifecycleState.CLOSING
+        state.is_closing = True
+        self._persist(state.symbol)
+        rec = (
+            await self.finalizer.execute_edge_completion(state, exit_price=ref_px)
+            if is_edge
+            else await self.finalizer.execute_liquidation(state, ref_px, reason, detail)
+        )
+        return self._finalize_or_keep_active_locked(state, rec)
+
+    async def _cleanup_orphan_locked(self, state: GridPositionState, live_qty: float) -> bool:
+        cleaned_ok, liq_q = await self.finalizer.execute_destructive_orphan_cleanup(state.symbol, state.side, live_qty)
+        if cleaned_ok:
+            state.reset_to_default(now_ts_ms=self._clock_ms())
+            self._persist(state.symbol)
+            self._emit_event(OrphanCleanedEvent(self.passport.slot_id, state.symbol, state.side, liq_q))
+        return cleaned_ok
+
     def _sync_qty_from_positions_or_delta(
         self,
         state: GridPositionState,
@@ -245,7 +247,8 @@ class PositionLifecycleFSM:
             else max(0.0, state.position_qty - exec_qty)
         )
 
-    async def handle_markov_signal(self, signal: MarkovSignalEvent, recent_candles: Sequence[Candle]) -> bool:
+    async def handle_markov_signal(self, signal: MarkovSignalEvent, recent_candles: Sequence[Candle] = ()) -> bool:
+        _ = recent_candles
         if not self.trading_enabled:
             return False
         sym = signal.symbol.upper().strip()
@@ -289,9 +292,8 @@ class PositionLifecycleFSM:
                     return False
                 eff_mult *= r_dec.size_multiplier
 
-            zr = self.zone_resolver.resolve(side, ref_px, signal, recent_candles)
             bp: Optional[GridBlueprint] = self.grid_builder.build(
-                sym, side, ref_px, zr.unload_zone_ratio, zr.mode, cur_eq, eff_mult
+                sym, side, ref_px, signal.entry_atr, cur_eq, eff_mult
             )
             if bp is None:
                 return False
@@ -317,25 +319,16 @@ class PositionLifecycleFSM:
 
             fill_qty = float(res.data.get("executedQty") or bp.initial_entry_qty)
             fill_px = float(res.data.get("avgPrice") or ref_px) or ref_px
-            final_bp = self.grid_builder.build(
-                sym, side, fill_px, zr.unload_zone_ratio, zr.mode, self.get_equity_usd(), eff_mult
-            )
+            final_bp = self.grid_builder.build(sym, side, fill_px, signal.entry_atr, self.get_equity_usd(), eff_mult)
             active_bp = final_bp if (final_bp is not None and self.grid_validator.validate(final_bp).ok) else bp
 
             state.apply_opened_grid(
-                fill_px=fill_px,
-                fill_qty=fill_qty,
-                allocated_notional_usd=active_bp.allocated_notional_usd,
-                grid_mode=active_bp.grid_mode,
-                zone_ratio_mode=active_bp.zone_ratio_mode,
-                unload_zone_ratio=active_bp.unload_zone_ratio,
-                lower_price=active_bp.lower_price,
-                upper_price=active_bp.upper_price,
-                stop_loss_price=active_bp.stop_loss_price,
-                anchor_index=active_bp.anchor_index,
-                single_level_qty=active_bp.single_level_qty,
-                levels=active_bp.levels,
-                entry_fee_usd=(fill_qty * fill_px) * self.taker_fee_rate,
+                fill_px=fill_px, fill_qty=fill_qty, allocated_notional_usd=active_bp.allocated_notional_usd,
+                grid_mode=active_bp.grid_mode, atr_cap_mode=active_bp.atr_cap_mode, entry_atr=active_bp.entry_atr,
+                initial_sl_risk_usd=active_bp.initial_sl_risk_usd, lower_price=active_bp.lower_price,
+                upper_price=active_bp.upper_price, stop_loss_price=active_bp.stop_loss_price,
+                anchor_index=active_bp.anchor_index, single_level_qty=active_bp.single_level_qty,
+                levels=active_bp.levels, entry_fee_usd=(fill_qty * fill_px) * self.taker_fee_rate, opened_ts_ms=now_ms,
             )
             self._persist(sym)
 
@@ -345,15 +338,45 @@ class PositionLifecycleFSM:
             if self.analytics is not None:
                 self.analytics.update_active_grids(self.get_active_states(), self.last_prices, self.get_equity_usd())
                 self.analytics.flush()
-            self._emit_event(
-                GridOpenedEvent(
-                    self.passport.slot_id, sym, side, active_bp.grid_mode, active_bp.zone_ratio_mode,
-                    fill_px, fill_qty, active_bp.allocated_notional_usd, active_bp.lower_price,
-                    active_bp.upper_price, active_bp.stop_loss_price, active_bp.anchor_index,
-                    len(state.levels), placed,
-                )
-            )
+            self._emit_event(GridOpenedEvent(
+                self.passport.slot_id, sym, side, active_bp.grid_mode, active_bp.atr_cap_mode, fill_px, fill_qty,
+                active_bp.allocated_notional_usd, active_bp.lower_price, active_bp.upper_price,
+                active_bp.stop_loss_price, active_bp.anchor_index, len(state.levels), placed,
+            ))
             return True
+
+    async def maybe_rebuild_grids(
+        self, symbol: str, current_atr: Optional[float], current_price: float, now_ts_ms: int
+    ) -> int:
+        """Плановый пересчёт ATR-диапазона активных сеток (раз в rebuild_interval_days): отмена и пересоздание лимиток."""
+        sym = symbol.upper().strip()
+        if sym not in self.states or current_atr is None or current_atr <= 0.0 or current_price <= 0.0:
+            return 0
+        actions = 0
+        async with self._lock(sym):
+            for side in ("LONG", "SHORT"):
+                state = self.states[sym][side]  # type: ignore[index]
+                plan = self.rebuilder.plan_rebuild(state, current_price, current_atr, now_ts_ms)
+                if plan.action == "SKIP":
+                    continue
+                if plan.action in ("CLOSE_SL", "CLOSE_TP"):
+                    reason: ExitReasonType = "STOP_LOSS" if plan.action == "CLOSE_SL" else "EDGE_TP"
+                    if await self._close_side_locked(state, current_price, reason, plan.reason):
+                        actions += 1
+                    continue
+                await self.broker.cancel_orders_for_side(sym, side)
+                state.apply_rebuilt_grid(
+                    lower_price=plan.lower_price, upper_price=plan.upper_price, stop_loss_price=plan.stop_loss_price,
+                    anchor_index=plan.anchor_index, cur_grid_index=plan.cur_grid_index,
+                    single_level_qty=plan.single_level_qty, levels=plan.levels,
+                    current_atr=current_atr, rebuild_ts_ms=now_ts_ms,
+                )
+                self._persist(sym)
+                placed = await self.executor.place_initial_grid(state)
+                self._persist(sym)
+                actions += 1
+                self.logger.info(f"[{sym}][{side}] ATR REBUILD #{state.rebuilds_count}: {plan.reason} | placed={placed}")
+        return actions
 
     def _find_level(self, state: GridPositionState, ev: OrderTradeUpdateEvent) -> Optional[GridLevelState]:
         for lvl in state.levels:
@@ -410,11 +433,7 @@ class PositionLifecycleFSM:
                 side == "SHORT" and event.order_side == "SELL"
             )
             if level.index == state.final_unload_edge_index():
-                state.lifecycle = PositionLifecycleState.CLOSING
-                state.is_closing = True
-                self._persist(sym)
-                rec = await self.finalizer.execute_edge_completion(state, exit_price=fill_px)
-                self._finalize_or_keep_active_locked(state, rec)
+                await self._close_side_locked(state, fill_px, "EDGE_TP", "", is_edge=True)
                 return
 
             open_orders = await self.broker.fetch_open_orders(sym)
@@ -429,18 +448,10 @@ class PositionLifecycleFSM:
             cur_px = self.last_prices.get(sym, fill_px)
             plan = self.healer.plan_repair(state, open_orders, cur_px, state.position_qty, filled_level_index=level.index)
             if plan.sl_breached:
-                state.lifecycle = PositionLifecycleState.CLOSING
-                state.is_closing = True
-                self._persist(sym)
-                rec = await self.finalizer.execute_liquidation(state, cur_px, "STOP_LOSS", f"SL breached @ {cur_px:.6g}")
-                self._finalize_or_keep_active_locked(state, rec)
+                await self._close_side_locked(state, cur_px, "STOP_LOSS", f"SL breached @ {cur_px:.6g}")
                 return
             if plan.edge_reached:
-                state.lifecycle = PositionLifecycleState.CLOSING
-                state.is_closing = True
-                self._persist(sym)
-                rec = await self.finalizer.execute_edge_completion(state, exit_price=cur_px)
-                self._finalize_or_keep_active_locked(state, rec)
+                await self._close_side_locked(state, cur_px, "EDGE_TP", "", is_edge=True)
                 return
 
             await self.executor.apply_repair_plan(state, plan)
@@ -503,13 +514,9 @@ class PositionLifecycleFSM:
                 if breached:
                     async with self._lock(sym):
                         if st.lifecycle == PositionLifecycleState.ACTIVE:
-                            st.lifecycle = PositionLifecycleState.CLOSING
-                            st.is_closing = True
-                            self._persist(sym)
-                            rec = await self.finalizer.execute_liquidation(
+                            if await self._close_side_locked(
                                 st, px, "STOP_LOSS", f"tick={px:.6g} breached SL={st.stop_loss_price:.6g}"
-                            )
-                            if self._finalize_or_keep_active_locked(st, rec):
+                            ):
                                 triggered += 1
         return triggered
 
@@ -531,11 +538,7 @@ class PositionLifecycleFSM:
 
             if state.lifecycle in (PositionLifecycleState.IDLE, PositionLifecycleState.PENDING_ENTRY):
                 if live_qty > eps:
-                    cleaned_ok, liq_q = await self.finalizer.execute_destructive_orphan_cleanup(sym, side, live_qty)
-                    if cleaned_ok:
-                        state.reset_to_default(now_ts_ms=self._clock_ms())
-                        self._persist(sym)
-                        self._emit_event(OrphanCleanedEvent(self.passport.slot_id, sym, side, liq_q))
+                    if await self._cleanup_orphan_locked(state, live_qty):
                         res["orphans_cleaned"] = 1
                     return res
                 if side_orders:
@@ -556,11 +559,7 @@ class PositionLifecycleFSM:
                 return res
 
             if not state.has_saved_grid():
-                cleaned_ok, liq_q = await self.finalizer.execute_destructive_orphan_cleanup(sym, side, live_qty)
-                if cleaned_ok:
-                    state.reset_to_default(now_ts_ms=self._clock_ms())
-                    self._persist(sym)
-                    self._emit_event(OrphanCleanedEvent(self.passport.slot_id, sym, side, liq_q))
+                if await self._cleanup_orphan_locked(state, live_qty):
                     res["orphans_cleaned"] = 1
                 return res
 
@@ -573,19 +572,11 @@ class PositionLifecycleFSM:
             plan = self.healer.plan_repair(state, side_orders, cur_px, live_qty, filled_level_index=None)
 
             if plan.sl_breached:
-                state.lifecycle = PositionLifecycleState.CLOSING
-                state.is_closing = True
-                self._persist(sym)
-                rec = await self.finalizer.execute_liquidation(state, cur_px, "STOP_LOSS", f"SL on reconcile @ {cur_px:.6g}")
-                if self._finalize_or_keep_active_locked(state, rec):
+                if await self._close_side_locked(state, cur_px, "STOP_LOSS", f"SL on reconcile @ {cur_px:.6g}"):
                     res["sl"] = 1
                 return res
             if plan.edge_reached:
-                state.lifecycle = PositionLifecycleState.CLOSING
-                state.is_closing = True
-                self._persist(sym)
-                rec = await self.finalizer.execute_edge_completion(state, exit_price=cur_px)
-                if self._finalize_or_keep_active_locked(state, rec):
+                if await self._close_side_locked(state, cur_px, "EDGE_TP", "", is_edge=True):
                     res["edge"] = 1
                 return res
 

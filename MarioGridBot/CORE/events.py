@@ -65,7 +65,7 @@ class GridOpenedEvent:
     symbol: str
     side: SideType
     grid_mode: str
-    zone_ratio_mode: str
+    atr_cap_mode: str
     entry_price: float
     entry_qty: float
     allocated_notional_usd: float
@@ -125,7 +125,7 @@ class StatusSnapshot:
     strategy_id: Optional[str] = None
     uds_connected: bool = False
     grid_mode: Optional[str] = None
-    zone_ratio_mode: Optional[str] = None
+    atr_cap_mode: Optional[str] = None
     hedge_mode: bool = False
     sizing_mode: Optional[str] = None
     symbols_count: int = 0

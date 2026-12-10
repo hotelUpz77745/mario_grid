@@ -155,10 +155,11 @@ class GridPositionState:
     initial_entry_qty: Optional[float] = None
     allocated_notional_usd: Optional[float] = None
 
-    # Геометрия сетки, ползунок и стоп-лосс
+    # Геометрия ATR-сетки, ползунок, ребилды и стоп-лосс
     grid_mode: Optional[str] = None
-    zone_ratio_mode: Optional[str] = None
-    unload_zone_ratio: Optional[float] = None
+    atr_cap_mode: Optional[str] = None
+    entry_atr: Optional[float] = None
+    initial_sl_risk_usd: Optional[float] = None
     lower_price: Optional[float] = None
     upper_price: Optional[float] = None
     stop_loss_price: Optional[float] = None
@@ -166,6 +167,8 @@ class GridPositionState:
     cur_grid_index: Optional[int] = None
     single_level_qty: Optional[float] = None
     levels: List[GridLevelState] = field(default_factory=list)
+    last_rebuild_ts_ms: Optional[int] = None
+    rebuilds_count: int = 0
 
     # Оперативные счётчики текущего цикла
     grid_fills_count: int = 0
@@ -242,8 +245,9 @@ class GridPositionState:
         fill_qty: float,
         allocated_notional_usd: float,
         grid_mode: str,
-        zone_ratio_mode: str,
-        unload_zone_ratio: float,
+        atr_cap_mode: str,
+        entry_atr: float,
+        initial_sl_risk_usd: float,
         lower_price: float,
         upper_price: float,
         stop_loss_price: float,
@@ -251,8 +255,9 @@ class GridPositionState:
         single_level_qty: float,
         levels: List[GridLevelState],
         entry_fee_usd: float,
+        opened_ts_ms: int,
     ) -> None:
-        """Атомарно заполняет состояние открытой сетки после исполнения рыночного входа."""
+        """Атомарно заполняет состояние открытой ATR-сетки после исполнения рыночного входа."""
         self.lifecycle = PositionLifecycleState.PLACING_GRID
         self.pending_entry = False
         self.in_position = True
@@ -262,8 +267,9 @@ class GridPositionState:
         self.initial_entry_qty = fill_qty
         self.allocated_notional_usd = allocated_notional_usd
         self.grid_mode = grid_mode
-        self.zone_ratio_mode = zone_ratio_mode
-        self.unload_zone_ratio = unload_zone_ratio
+        self.atr_cap_mode = atr_cap_mode
+        self.entry_atr = entry_atr
+        self.initial_sl_risk_usd = initial_sl_risk_usd
         self.lower_price = lower_price
         self.upper_price = upper_price
         self.stop_loss_price = stop_loss_price
@@ -271,7 +277,34 @@ class GridPositionState:
         self.cur_grid_index = anchor_index
         self.single_level_qty = single_level_qty
         self.levels = list(levels)
+        self.last_rebuild_ts_ms = opened_ts_ms
+        self.rebuilds_count = 0
         self.accrued_fees_usd += entry_fee_usd
+
+    def apply_rebuilt_grid(
+        self,
+        *,
+        lower_price: float,
+        upper_price: float,
+        stop_loss_price: float,
+        anchor_index: int,
+        cur_grid_index: int,
+        single_level_qty: float,
+        levels: List[GridLevelState],
+        current_atr: float,
+        rebuild_ts_ms: int,
+    ) -> None:
+        """Атомарно обновляет геометрию и уровни активной сетки при плановом пересчёте ATR."""
+        self.lower_price = lower_price
+        self.upper_price = upper_price
+        self.stop_loss_price = stop_loss_price
+        self.anchor_index = anchor_index
+        self.cur_grid_index = cur_grid_index
+        self.single_level_qty = single_level_qty
+        self.levels = list(levels)
+        self.entry_atr = current_atr
+        self.last_rebuild_ts_ms = rebuild_ts_ms
+        self.rebuilds_count += 1
 
     def reset_to_default(self, now_ts_ms: Optional[int] = None) -> None:
         """Полный сброс состояния стороны в канонический дефолт IDLE."""
@@ -287,8 +320,9 @@ class GridPositionState:
         self.initial_entry_qty = None
         self.allocated_notional_usd = None
         self.grid_mode = None
-        self.zone_ratio_mode = None
-        self.unload_zone_ratio = None
+        self.atr_cap_mode = None
+        self.entry_atr = None
+        self.initial_sl_risk_usd = None
         self.lower_price = None
         self.upper_price = None
         self.stop_loss_price = None
@@ -296,6 +330,8 @@ class GridPositionState:
         self.cur_grid_index = None
         self.single_level_qty = None
         self.levels = []
+        self.last_rebuild_ts_ms = None
+        self.rebuilds_count = 0
         self.grid_fills_count = 0
         self.realized_grid_pnl_usd = 0.0
         self.accrued_fees_usd = 0.0
@@ -319,8 +355,9 @@ class GridPositionState:
             "initial_entry_qty": self.initial_entry_qty,
             "allocated_notional_usd": self.allocated_notional_usd,
             "grid_mode": self.grid_mode,
-            "zone_ratio_mode": self.zone_ratio_mode,
-            "unload_zone_ratio": self.unload_zone_ratio,
+            "atr_cap_mode": self.atr_cap_mode,
+            "entry_atr": self.entry_atr,
+            "initial_sl_risk_usd": self.initial_sl_risk_usd,
             "lower_price": self.lower_price,
             "upper_price": self.upper_price,
             "stop_loss_price": self.stop_loss_price,
@@ -328,6 +365,8 @@ class GridPositionState:
             "cur_grid_index": self.cur_grid_index,
             "single_level_qty": self.single_level_qty,
             "levels": [lvl.to_dict() for lvl in self.levels],
+            "last_rebuild_ts_ms": self.last_rebuild_ts_ms,
+            "rebuilds_count": int(self.rebuilds_count),
             "grid_fills_count": int(self.grid_fills_count),
             "realized_grid_pnl_usd": round(float(self.realized_grid_pnl_usd), 6),
             "accrued_fees_usd": round(float(self.accrued_fees_usd), 6),
@@ -357,9 +396,10 @@ class GridPositionState:
                 float(raw["allocated_notional_usd"]) if raw["allocated_notional_usd"] is not None else None
             ),
             grid_mode=str(raw["grid_mode"]) if raw["grid_mode"] is not None else None,
-            zone_ratio_mode=str(raw["zone_ratio_mode"]) if raw["zone_ratio_mode"] is not None else None,
-            unload_zone_ratio=(
-                float(raw["unload_zone_ratio"]) if raw["unload_zone_ratio"] is not None else None
+            atr_cap_mode=str(raw["atr_cap_mode"]) if raw.get("atr_cap_mode") is not None else None,
+            entry_atr=float(raw["entry_atr"]) if raw.get("entry_atr") is not None else None,
+            initial_sl_risk_usd=(
+                float(raw["initial_sl_risk_usd"]) if raw.get("initial_sl_risk_usd") is not None else None
             ),
             lower_price=float(raw["lower_price"]) if raw["lower_price"] is not None else None,
             upper_price=float(raw["upper_price"]) if raw["upper_price"] is not None else None,
@@ -370,6 +410,10 @@ class GridPositionState:
                 float(raw["single_level_qty"]) if raw["single_level_qty"] is not None else None
             ),
             levels=[GridLevelState.from_dict(item) for item in raw["levels"]],
+            last_rebuild_ts_ms=(
+                int(raw["last_rebuild_ts_ms"]) if raw.get("last_rebuild_ts_ms") is not None else None
+            ),
+            rebuilds_count=int(raw.get("rebuilds_count", 0)),
             grid_fills_count=int(raw["grid_fills_count"]),
             realized_grid_pnl_usd=float(raw["realized_grid_pnl_usd"]),
             accrued_fees_usd=float(raw["accrued_fees_usd"]),
@@ -394,7 +438,7 @@ class CycleRecord:
     exit_price: float
     allocated_notional_usd: float
     grid_mode: str
-    zone_ratio_mode: str
+    atr_cap_mode: str
     grid_fills_count: int
     gross_pnl_usd: float
     fees_usd: float
@@ -402,3 +446,6 @@ class CycleRecord:
     net_pnl_usd: float
     exit_reason: ExitReasonType
     exit_detail: Optional[str] = None
+    initial_entry_qty: float = 0.0
+    initial_sl_risk_usd: float = 0.0
+    rebuilds_count: int = 0

@@ -136,7 +136,40 @@ class BacktestMetricsCollector:
         fees_total = sum(c.fees_usd for c in self.cycles)
         funding_total = sum(c.funding_usd for c in self.cycles)
         grid_fills_total = sum(c.grid_fills_count for c in self.cycles)
+        rebuilds_total = sum(c.rebuilds_count for c in self.cycles)
         hold_hours = [max(0.0, (c.closed_ts_ms - c.opened_ts_ms) / 3_600_000.0) for c in self.cycles]
+
+        # Аналитика среднего Edge одного полного цикла и декомпозиция Trend vs Ping-Pong
+        avg_cycle_pnl = (sum(c.net_pnl_usd for c in self.cycles) / n) if n > 0 else 0.0
+        avg_win_usd = (gross_win / len(wins)) if wins else 0.0
+        avg_loss_usd = (-gross_loss / len(losses)) if losses else 0.0
+        payoff_ratio = (avg_win_usd / abs(avg_loss_usd)) if abs(avg_loss_usd) > 1e-9 else 0.0
+
+        roi_samples = [
+            (c.net_pnl_usd / c.allocated_notional_usd) * 100.0
+            for c in self.cycles
+            if c.allocated_notional_usd > 0.0
+        ]
+        r_samples = [
+            (c.net_pnl_usd / c.initial_sl_risk_usd)
+            for c in self.cycles
+            if c.initial_sl_risk_usd > 0.0
+        ]
+        dir_gross_total = 0.0
+        est_hold_fees_total = 0.0
+        for c in self.cycles:
+            iq = float(c.initial_entry_qty)
+            if iq > 0.0:
+                dir_gross_total += (
+                    ((c.exit_price - c.entry_price) * iq)
+                    if c.side == "LONG"
+                    else ((c.entry_price - c.exit_price) * iq)
+                )
+                est_hold_fees_total += (c.entry_price + c.exit_price) * iq * 0.0005
+        gross_pnl_total = sum(c.gross_pnl_usd for c in self.cycles)
+        pingpong_micro_gross = gross_pnl_total - dir_gross_total
+        extra_grid_fees = fees_total - est_hold_fees_total
+        net_pingpong_alpha = pingpong_micro_gross - extra_grid_fees
 
         exit_reasons: Dict[str, int] = {}
         monthly_pnl: Dict[str, float] = {}
@@ -174,8 +207,19 @@ class BacktestMetricsCollector:
             "cycles": n,
             "cycles_per_month": round(n / months_count, 1),
             "grid_fills_total": grid_fills_total,
+            "rebuilds_total": rebuilds_total,
             "wr_pct": round(wr_pct, 2),
             "pf": round(pf, 2),
+            "avg_cycle_pnl_usd": round(avg_cycle_pnl, 2),
+            "avg_cycle_roi_pct": round(sum(roi_samples) / len(roi_samples), 3) if roi_samples else 0.0,
+            "avg_r_multiple": round(sum(r_samples) / len(r_samples), 4) if r_samples else 0.0,
+            "avg_win_usd": round(avg_win_usd, 2),
+            "avg_loss_usd": round(avg_loss_usd, 2),
+            "payoff_ratio": round(payoff_ratio, 3),
+            "directional_gross_usd": round(dir_gross_total, 2),
+            "pingpong_micro_gross_usd": round(pingpong_micro_gross, 2),
+            "extra_grid_fees_usd": round(-extra_grid_fees, 2),
+            "net_pingpong_alpha_usd": round(net_pingpong_alpha, 2),
             "fees_usd": round(-fees_total, 2),
             "funding_usd": round(funding_total, 2),
             "hold_avg_h": round(sum(hold_hours) / len(hold_hours), 1) if hold_hours else 0.0,

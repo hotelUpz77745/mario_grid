@@ -270,88 +270,60 @@ class PortfolioRiskConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class ZoneRatioConfig:
-    mode: str
-    static_unload_zone_ratio: float
-    min_unload_zone_ratio: float
-    max_unload_zone_ratio: float
-    markov_strength_scale: float
-    extremes_lookback_candles: int
-    vpvr_lookback_candles: int
-    vpvr_bins: int
-    vpvr_value_area_ratio: float
-    hybrid_markov_weight_ratio: float
-    hybrid_vpvr_weight_ratio: float
-    hybrid_extremes_weight_ratio: float
-
-    @classmethod
-    def from_dict(cls, raw: Dict[str, Any]) -> "ZoneRatioConfig":
-        mode = str(raw["mode"]).strip().lower()
-        if mode not in ("static", "markov_strength", "local_extremes", "vpvr_profile", "hybrid"):
-            raise ValueError(f"Unsupported zone_ratio.mode: '{mode}'")
-        return cls(
-            mode=mode,
-            static_unload_zone_ratio=_pct_to_ratio(raw["static_unload_zone_pct"]),
-            min_unload_zone_ratio=_pct_to_ratio(raw["min_unload_zone_pct"]),
-            max_unload_zone_ratio=_pct_to_ratio(raw["max_unload_zone_pct"]),
-            markov_strength_scale=float(raw["markov_strength_scale"]),
-            extremes_lookback_candles=int(raw["extremes_lookback_candles"]),
-            vpvr_lookback_candles=int(raw["vpvr_lookback_candles"]),
-            vpvr_bins=int(raw["vpvr_bins"]),
-            vpvr_value_area_ratio=_pct_to_ratio(raw["vpvr_value_area_pct"]),
-            hybrid_markov_weight_ratio=_pct_to_ratio(raw["hybrid_markov_weight_pct"]),
-            hybrid_vpvr_weight_ratio=_pct_to_ratio(raw["hybrid_vpvr_weight_pct"]),
-            hybrid_extremes_weight_ratio=_pct_to_ratio(raw["hybrid_extremes_weight_pct"]),
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class CustomLevelSpec:
-    offset_ratio: float
-    volume_weight_ratio: float
-
-    @classmethod
-    def from_dict(cls, raw: Dict[str, Any]) -> "CustomLevelSpec":
-        off = _pct_to_ratio(raw["offset_pct"])
-        wt = _pct_to_ratio(raw["volume_weight_pct"])
-        if off <= 0.0 or wt <= 0.0:
-            raise ValueError(f"CustomLevelSpec requires positive offset_pct and volume_weight_pct, got {raw}")
-        return cls(offset_ratio=off, volume_weight_ratio=wt)
-
-
-@dataclass(frozen=True, slots=True)
 class GridConfig:
-    mode: str  # 'arithmetic' | 'custom_json'
+    """Строгая конфигурация ATR-диапазонной Ping-Pong сетки (3 главных параметра + политика капа и ребилда)."""
+
+    mode: str  # 'atr_range'
+    sl_atr_mult: float
+    tp_atr_mult: float
+    target_step_ratio: float
+    atr_cap_mode: str  # 'cap_sl_pct' | 'auto_widen_step' | 'strict_skip'
+    max_sl_span_ratio: float
+    max_total_intervals: int
     rebuy_on_unload_fill: bool
     sl_gap_steps: Optional[float]
-    sl_extra_offset_ratio: Optional[float]
-    arithmetic_step_ratio: float
-    arithmetic_total_intervals: int
-    custom_unload_capital_share_ratio: float
-    custom_accumulate_levels: Tuple[CustomLevelSpec, ...]
-    custom_unload_levels: Tuple[CustomLevelSpec, ...]
+    rebuild_interval_days: Optional[int]
+    rebuild_anchor_mode: str  # 'current_price' | 'entry_price'
+    sl_ratchet_only: bool
+    rebuild_risk_tolerance_ratio: float
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "GridConfig":
         mode = str(raw["mode"]).strip().lower()
-        if mode not in ("arithmetic", "custom_json"):
-            raise ValueError(f"Unsupported grid.mode: '{mode}'")
-        arith = raw["arithmetic"]
-        cust = raw["custom_json"]
-        acc_lvls = tuple(CustomLevelSpec.from_dict(x) for x in cust["accumulate_levels"])
-        unl_lvls = tuple(CustomLevelSpec.from_dict(x) for x in cust["unload_levels"])
-        if mode == "custom_json" and (not acc_lvls or not unl_lvls):
-            raise ValueError("custom_json grid mode requires non-empty accumulate_levels and unload_levels")
+        if mode != "atr_range":
+            raise ValueError(f"Unsupported grid.mode: '{mode}' (expected 'atr_range')")
+        cap_mode = str(raw["atr_cap_mode"]).strip().lower()
+        if cap_mode not in ("cap_sl_pct", "auto_widen_step", "strict_skip"):
+            raise ValueError(f"Unsupported grid.atr_cap_mode: '{cap_mode}'")
+        reb = raw["rebuild"]
+        anchor_mode = str(reb["anchor_mode"]).strip().lower()
+        if anchor_mode not in ("current_price", "entry_price"):
+            raise ValueError(f"Unsupported grid.rebuild.anchor_mode: '{anchor_mode}'")
+        sl_m = float(raw["sl_atr_mult"])
+        tp_m = float(raw["tp_atr_mult"])
+        step_r = _pct_to_ratio(raw["target_step_pct"])
+        if sl_m <= 0.0 or tp_m <= 0.0 or step_r <= 0.0:
+            raise ValueError("sl_atr_mult, tp_atr_mult and target_step_pct must be > 0")
+        max_iv = int(raw["max_total_intervals"])
+        if max_iv < 2:
+            raise ValueError("max_total_intervals must be >= 2")
+        reb_days = int(reb["interval_days"]) if reb["interval_days"] is not None else None
+        if reb_days is not None and reb_days < 1:
+            raise ValueError("grid.rebuild.interval_days must be >= 1 or null")
         return cls(
             mode=mode,
+            sl_atr_mult=sl_m,
+            tp_atr_mult=tp_m,
+            target_step_ratio=step_r,
+            atr_cap_mode=cap_mode,
+            max_sl_span_ratio=_pct_to_ratio(raw["max_sl_span_pct"]),
+            max_total_intervals=max_iv,
             rebuy_on_unload_fill=bool(raw["rebuy_on_unload_fill"]),
             sl_gap_steps=float(raw["sl_gap_steps"]) if raw["sl_gap_steps"] is not None else None,
-            sl_extra_offset_ratio=_opt_pct_to_ratio(raw["sl_extra_offset_pct"]),
-            arithmetic_step_ratio=_pct_to_ratio(arith["step_pct"]),
-            arithmetic_total_intervals=int(arith["total_intervals"]),
-            custom_unload_capital_share_ratio=_pct_to_ratio(cust["unload_capital_share_pct"]),
-            custom_accumulate_levels=acc_lvls,
-            custom_unload_levels=unl_lvls,
+            rebuild_interval_days=reb_days,
+            rebuild_anchor_mode=anchor_mode,
+            sl_ratchet_only=bool(reb["sl_ratchet_only"]),
+            rebuild_risk_tolerance_ratio=_pct_to_ratio(reb["risk_tolerance_pct"]),
         )
 
 
@@ -369,7 +341,6 @@ class StrategyPassport:
     markov: MarkovConfig
     market_sentinel: MarketSentinelConfig
     portfolio_risk: PortfolioRiskConfig
-    zone_ratio: ZoneRatioConfig
     grid: GridConfig
 
 
@@ -407,7 +378,6 @@ class StrictConfigLoader:
             markov=MarkovConfig.from_dict(raw["markov"]),
             market_sentinel=MarketSentinelConfig.from_dict(raw["market_sentinel"]),
             portfolio_risk=PortfolioRiskConfig.from_dict(raw["portfolio_risk"]),
-            zone_ratio=ZoneRatioConfig.from_dict(raw["zone_ratio"]),
             grid=GridConfig.from_dict(raw["grid"]),
         )
 

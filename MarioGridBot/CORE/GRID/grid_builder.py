@@ -1,9 +1,8 @@
 # Path: MarioGridBot/CORE/GRID/grid_builder.py
-# Role: Билдеры сеток (арифметическая и кастомная JSON/Фибоначчи), расчёт SL и сайзер бюджета (fixed/reinvest/risk_parity_grid)
+# Role: Билдер ATR-диапазонной Ping-Pong сетки (sl_atr_mult / tp_atr_mult / target_step_pct + 3 политики ATR-капа) и сайзер капитала
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -14,15 +13,16 @@ from MarioGridBot.CORE.spec_manager import SpecManager
 
 @dataclass(frozen=True, slots=True)
 class GridBlueprint:
-    """Полный валидируемый чертёж сетки до отправки рыночного входа на биржу."""
+    """Полный валидируемый чертёж ATR-сетки до отправки рыночного входа на биржу."""
 
     symbol: str
     side: SideType
     grid_mode: str
-    zone_ratio_mode: str
-    unload_zone_ratio: float
+    atr_cap_mode: str
+    entry_atr: float
     entry_price: float
     allocated_notional_usd: float
+    initial_sl_risk_usd: float
     initial_entry_qty: float
     single_level_qty: float
     anchor_index: int
@@ -32,37 +32,122 @@ class GridBlueprint:
     levels: List[GridLevelState]
 
 
-def compute_grid_stop_loss(
+def compute_atr_span_ratios(
+    grid_cfg: GridConfig,
+    ref_price: float,
+    atr: float,
+) -> Optional[Tuple[float, float]]:
+    """
+    Вычисляет доли диапазона закупки/SL (`sl_ratio`) и разгрузки/TP (`tp_ratio`) от `ref_price` и `ATR`:
+    - при `atr_cap_mode == 'cap_sl_pct'` подрезает `sl_ratio` сверху по `max_sl_span_ratio`,
+      пропорционально сохраняя соотношение сторон `tp_atr_mult / sl_atr_mult`.
+    """
+    if ref_price <= 0.0 or atr <= 0.0:
+        return None
+    raw_sl = (grid_cfg.sl_atr_mult * atr) / ref_price
+    raw_tp = (grid_cfg.tp_atr_mult * atr) / ref_price
+    if raw_sl <= 1e-6 or raw_tp <= 1e-6:
+        return None
+
+    if grid_cfg.atr_cap_mode == "cap_sl_pct" and raw_sl > grid_cfg.max_sl_span_ratio:
+        scale = grid_cfg.max_sl_span_ratio / raw_sl
+        sl_ratio = grid_cfg.max_sl_span_ratio
+        tp_ratio = raw_tp * scale
+    else:
+        sl_ratio = raw_sl
+        tp_ratio = raw_tp
+
+    # Защита от ухода цен в <= 0 для LONG на экстремальной волатильности
+    if sl_ratio > 0.85:
+        scale = 0.85 / sl_ratio
+        sl_ratio = 0.85
+        tp_ratio *= scale
+    return sl_ratio, tp_ratio
+
+
+def compute_interval_counts(
+    sl_ratio: float,
+    tp_ratio: float,
+    target_step_ratio: float,
+    max_total_intervals: int,
+    sl_gap_steps: Optional[float],
+) -> Tuple[int, int]:
+    """
+    Рассчитывает число уровней закупки `n_acc` и разгрузки `n_unload` из среднего отступа `target_step_ratio`.
+    Учитывает зазор `sl_gap_steps` между внешним уровнем закупки и стоп-лоссом.
+    """
+    gap = max(0.0, float(sl_gap_steps)) if sl_gap_steps is not None else 0.0
+    raw_acc = max(1, int(round((sl_ratio / target_step_ratio) - gap)))
+    raw_unl = max(1, int(round(tp_ratio / target_step_ratio)))
+    if raw_acc + raw_unl <= max_total_intervals:
+        return raw_acc, raw_unl
+
+    ratio_unl = tp_ratio / (sl_ratio + tp_ratio)
+    n_unl = max(1, min(max_total_intervals - 1, int(round(max_total_intervals * ratio_unl))))
+    n_acc = max(1, max_total_intervals - n_unl)
+    return n_acc, n_unl
+
+
+def build_atr_price_ladder(
     symbol: str,
     side: SideType,
-    sorted_prices: List[float],
+    anchor_px: float,
+    sl_ratio: float,
+    tp_ratio: float,
+    n_acc: int,
+    n_unload: int,
     sl_gap_steps: Optional[float],
-    sl_extra_offset_ratio: Optional[float],
     spec_manager: SpecManager,
-) -> Optional[float]:
+) -> Optional[Tuple[List[float], int, float]]:
     """
-    Вычисляет стоп-лосс от внешнего края закупочной зоны сетки (+ опциональный зазор в шагах сетки и/или доле):
-    - для LONG: min(prices) - gap - extra
-    - для SHORT: max(prices) + gap + extra
+    Строит строго возрастающую лестницу цен (`n_acc + n_unload + 1` точек), индекс якоря и точную цену `SL`:
+    - `SL` лежит ровно на дистанции `sl_ratio` от `anchor_px`;
+    - `n_acc` закупочных уровней распределены равномерно строго внутри `[anchor_px .. SL)` с зазором `sl_gap_steps`;
+    - `n_unload` разгрузочных уровней распределены равномерно до края `tp_ratio`.
     """
-    if len(sorted_prices) < 2:
+    if anchor_px <= 0.0 or n_acc < 1 or n_unload < 1:
         return None
-    if side == "LONG":
-        edge = sorted_prices[0]
-        outer_step = abs(sorted_prices[1] - sorted_prices[0])
-        gap = (outer_step * sl_gap_steps) if sl_gap_steps is not None else 0.0
-        extra = (edge * sl_extra_offset_ratio) if sl_extra_offset_ratio is not None else 0.0
-        raw_sl = edge - gap - extra
-        if raw_sl <= 0.0:
-            return None
-        return spec_manager.round_price(symbol, raw_sl)
+    sym = symbol.upper().strip()
+    gap = max(0.0, float(sl_gap_steps)) if sl_gap_steps is not None else 0.0
+    acc_denom = float(n_acc) + gap
+    acc_step = (anchor_px * sl_ratio) / acc_denom
+    unl_step = (anchor_px * tp_ratio) / float(n_unload)
+    if acc_step <= 0.0 or unl_step <= 0.0:
+        return None
 
-    edge = sorted_prices[-1]
-    outer_step = abs(sorted_prices[-1] - sorted_prices[-2])
-    gap = (outer_step * sl_gap_steps) if sl_gap_steps is not None else 0.0
-    extra = (edge * sl_extra_offset_ratio) if sl_extra_offset_ratio is not None else 0.0
-    raw_sl = edge + gap + extra
-    return spec_manager.round_price(symbol, raw_sl)
+    if side == "LONG":
+        sl_raw = anchor_px * (1.0 - sl_ratio)
+        if sl_raw <= 0.0:
+            return None
+        anchor_idx = n_acc
+        raw_prices = (
+            [anchor_px - (n_acc - i) * acc_step for i in range(n_acc)]
+            + [anchor_px]
+            + [anchor_px + (j + 1) * unl_step for j in range(n_unload)]
+        )
+    else:
+        sl_raw = anchor_px * (1.0 + sl_ratio)
+        anchor_idx = n_unload
+        raw_prices = (
+            [anchor_px - (n_unload - i) * unl_step for i in range(n_unload)]
+            + [anchor_px]
+            + [anchor_px + (j + 1) * acc_step for j in range(n_acc)]
+        )
+
+    if any(p <= 0.0 for p in raw_prices):
+        return None
+    prices = [spec_manager.round_price(sym, p) for p in raw_prices]
+    sl_price = spec_manager.round_price(sym, sl_raw)
+    if sl_price <= 0.0:
+        return None
+    for i in range(len(prices) - 1):
+        if prices[i] >= prices[i + 1]:
+            return None
+    if side == "LONG" and sl_price >= prices[0]:
+        return None
+    if side == "SHORT" and sl_price <= prices[-1]:
+        return None
+    return prices, anchor_idx, sl_price
 
 
 class GridCapitalSizer:
@@ -96,7 +181,6 @@ class GridCapitalSizer:
             mult = conf if self.cfg.reinvest_apply_multipliers else 1.0
             return max(0.0, float(equity_usd) * self.cfg.reinvest_notional_equity_ratio * mult)
 
-        # risk_parity_grid: точный убыток на 1 USDT капитала сетки при полном заполнении закупочной зоны до SL
         unit_loss = 0.0
         if entry_price > 0.0:
             unit_loss += initial_capital_share * (abs(entry_price - stop_loss_price) / entry_price)
@@ -117,95 +201,71 @@ class GridCapitalSizer:
         return max(self.cfg.risk_min_notional_usd, min(self.cfg.risk_max_notional_usd, raw_notional))
 
 
-class BaseGridBuilder(ABC):
-    """Абстрактный генератор чертежа сетки (Strategy Pattern)."""
+class AtrRangeGridBuilder:
+    """
+    Чистый ATR-диапазонный билдер Ping-Pong сетки:
+    - 3 главных параметра: `sl_atr_mult` (риск/добор), `tp_atr_mult` (разгрузка/тейк), `target_step_pct` (средний шаг);
+    - 3 политики высокого ATR: `cap_sl_pct` (база), `auto_widen_step`, `strict_skip`.
+    """
 
-    def __init__(self, grid_cfg: GridConfig, sizer: GridCapitalSizer, spec_manager: SpecManager):
+    def __init__(
+        self,
+        grid_cfg: GridConfig,
+        sizer: GridCapitalSizer,
+        spec_manager: SpecManager,
+        min_notional_safety_ratio: float = 0.05,
+    ):
         self.grid_cfg = grid_cfg
         self.sizer = sizer
         self.spec_manager = spec_manager
+        self.min_notional_safety_ratio = float(min_notional_safety_ratio)
 
-    @abstractmethod
-    def build(
+    def _assemble_blueprint(
         self,
-        symbol: str,
+        sym: str,
         side: SideType,
         entry_price: float,
-        unload_zone_ratio: float,
-        zone_ratio_mode: str,
+        entry_atr: float,
+        sl_ratio: float,
+        tp_ratio: float,
+        n_acc: int,
+        n_unload: int,
         equity_usd: float,
-        confidence_multiplier: float,
+        size_multiplier: float,
     ) -> Optional[GridBlueprint]:
-        raise NotImplementedError
-
-
-class ArithmeticGridBuilder(BaseGridBuilder):
-    """
-    Классическая арифметическая сетка:
-    - шаг delta_p = entry_price * step_ratio;
-    - уровни строго отсортированы по возрастанию цены 0 .. N;
-    - единый объём контрактов на каждый рабочий интервал (unit_qty) гарантирует точный баланс Ping-Pong.
-    """
-
-    def build(
-        self,
-        symbol: str,
-        side: SideType,
-        entry_price: float,
-        unload_zone_ratio: float,
-        zone_ratio_mode: str,
-        equity_usd: float,
-        confidence_multiplier: float,
-    ) -> Optional[GridBlueprint]:
-        sym = symbol.upper().strip()
-        n = int(self.grid_cfg.arithmetic_total_intervals)
-        if n < 2 or entry_price <= 0.0:
-            return None
-
-        unload_count = max(1, min(n - 1, int(round(n * unload_zone_ratio))))
-        acc_count = n - unload_count
-        anchor_idx = acc_count if side == "LONG" else unload_count
-
-        delta_p = entry_price * self.grid_cfg.arithmetic_step_ratio
-        if delta_p <= 0.0:
-            return None
-
-        prices: List[float] = []
-        for idx in range(n + 1):
-            raw_px = entry_price + (idx - anchor_idx) * delta_p
-            if raw_px <= 0.0:
-                return None
-            prices.append(self.spec_manager.round_price(sym, raw_px))
-
-        sl_price = compute_grid_stop_loss(
+        ladder = build_atr_price_ladder(
             symbol=sym,
             side=side,
-            sorted_prices=prices,
+            anchor_px=entry_price,
+            sl_ratio=sl_ratio,
+            tp_ratio=tp_ratio,
+            n_acc=n_acc,
+            n_unload=n_unload,
             sl_gap_steps=self.grid_cfg.sl_gap_steps,
-            sl_extra_offset_ratio=self.grid_cfg.sl_extra_offset_ratio,
             spec_manager=self.spec_manager,
         )
-        if sl_price is None:
+        if ladder is None:
             return None
-
+        prices, anchor_idx, sl_price = ladder
+        n_total = n_acc + n_unload
         anchor_px = prices[anchor_idx]
-        share_per_lvl = 1.0 / float(n)
-        init_share = unload_count * share_per_lvl
+        share_per_lvl = 1.0 / float(n_total)
+        init_share = float(n_unload) * share_per_lvl
         acc_shares: List[Tuple[float, float]] = [
             (prices[i], share_per_lvl)
-            for i in range(n + 1)
+            for i in range(len(prices))
             if (i < anchor_idx if side == "LONG" else i > anchor_idx)
         ]
 
         notional_usd = self.sizer.compute_grid_notional_usd(
             equity_usd=equity_usd,
-            confidence_multiplier=confidence_multiplier,
+            confidence_multiplier=size_multiplier,
             entry_price=anchor_px,
             stop_loss_price=sl_price,
             initial_capital_share=init_share,
             accumulate_price_shares=acc_shares,
         )
-        unit_qty = self.spec_manager.round_qty(sym, (notional_usd / float(n)) / anchor_px)
+        unit_qty = self.spec_manager.round_qty(sym, (notional_usd / float(n_total)) / anchor_px)
         if unit_qty <= 0.0:
             return None
 
@@ -214,14 +274,8 @@ class ArithmeticGridBuilder(BaseGridBuilder):
             if idx == anchor_idx:
                 levels.append(
                     GridLevelState(
-                        index=idx,
-                        price=px,
-                        role="ANCHOR",
-                        order_side=None,
-                        base_qty=unit_qty,
-                        order_qty=0.0,
-                        volume_share_ratio=share_per_lvl,
-                        status="IDLE",
+                        index=idx, price=px, role="ANCHOR", order_side=None,
+                        base_qty=unit_qty, order_qty=0.0, volume_share_ratio=share_per_lvl, status="IDLE",
                     )
                 )
             else:
@@ -230,27 +284,31 @@ class ArithmeticGridBuilder(BaseGridBuilder):
                 o_side = ("BUY" if is_acc else "SELL") if side == "LONG" else ("SELL" if is_acc else "BUY")
                 levels.append(
                     GridLevelState(
-                        index=idx,
-                        price=px,
-                        role=role,  # type: ignore[arg-type]
-                        order_side=o_side,  # type: ignore[arg-type]
-                        base_qty=unit_qty,
-                        order_qty=unit_qty,
-                        volume_share_ratio=share_per_lvl,
-                        status="IDLE",
+                        index=idx, price=px, role=role, order_side=o_side,
+                        base_qty=unit_qty, order_qty=unit_qty, volume_share_ratio=share_per_lvl, status="IDLE",
                     )
                 )
 
-        initial_qty = self.spec_manager.round_qty(sym, unit_qty * unload_count)
+        init_qty = self.spec_manager.round_qty(sym, unit_qty * float(n_unload))
+        if init_qty <= 0.0:
+            return None
+
+        # Точный худший убыток до SL при полном заполнении всех уровней закупки
+        sl_risk = abs(anchor_px - sl_price) * init_qty
+        for lvl in levels:
+            if lvl.role == "ACCUMULATE":
+                sl_risk += abs(lvl.price - sl_price) * lvl.base_qty
+
         return GridBlueprint(
             symbol=sym,
             side=side,
-            grid_mode="arithmetic",
-            zone_ratio_mode=zone_ratio_mode,
-            unload_zone_ratio=unload_count / float(n),
+            grid_mode=self.grid_cfg.mode,
+            atr_cap_mode=self.grid_cfg.atr_cap_mode,
+            entry_atr=float(entry_atr),
             entry_price=anchor_px,
             allocated_notional_usd=notional_usd,
-            initial_entry_qty=initial_qty,
+            initial_sl_risk_usd=max(0.0, sl_risk),
+            initial_entry_qty=init_qty,
             single_level_qty=unit_qty,
             anchor_index=anchor_idx,
             lower_price=prices[0],
@@ -259,159 +317,70 @@ class ArithmeticGridBuilder(BaseGridBuilder):
             levels=levels,
         )
 
-
-class CustomJsonGridBuilder(BaseGridBuilder):
-    """
-    Кастомная сетка из JSON (геометрическая / Фибоначчи с произвольными отступами и весами объёмов):
-    - для LONG: accumulate_levels откладываются вниз, unload_levels вверх;
-    - для SHORT: зеркально (unload_levels вниз, accumulate_levels вверх);
-    - начальный MARKET-вход равен сумме объёмов всех unload_levels.
-    """
-
     def build(
         self,
         symbol: str,
         side: SideType,
         entry_price: float,
-        unload_zone_ratio: float,
-        zone_ratio_mode: str,
+        entry_atr: Optional[float],
         equity_usd: float,
-        confidence_multiplier: float,
+        size_multiplier: float,
     ) -> Optional[GridBlueprint]:
         sym = symbol.upper().strip()
-        acc_specs = sorted(self.grid_cfg.custom_accumulate_levels, key=lambda x: x.offset_ratio)
-        unl_specs = sorted(self.grid_cfg.custom_unload_levels, key=lambda x: x.offset_ratio)
-        if not acc_specs or not unl_specs or entry_price <= 0.0:
+        if entry_atr is None or entry_atr <= 0.0 or entry_price <= 0.0:
             return None
-
-        acc_w_sum = sum(x.volume_weight_ratio for x in acc_specs)
-        unl_w_sum = sum(x.volume_weight_ratio for x in unl_specs)
-        if acc_w_sum <= 0.0 or unl_w_sum <= 0.0:
+        spans = compute_atr_span_ratios(self.grid_cfg, entry_price, entry_atr)
+        if spans is None:
             return None
-
-        anchor_px = self.spec_manager.round_price(sym, entry_price)
-        unl_share_total = max(0.05, min(0.95, self.grid_cfg.custom_unload_capital_share_ratio))
-        acc_share_total = 1.0 - unl_share_total
-
-        # Формируем уровни строго в порядке возрастания цены: [нижние ..., anchor, ... верхние]
-        raw_nodes: List[Tuple[float, str, float]] = []  # (price, role, capital_share)
-        if side == "LONG":
-            for spec in reversed(acc_specs):
-                px = self.spec_manager.round_price(sym, entry_price * (1.0 - spec.offset_ratio))
-                if px <= 0.0:
-                    return None
-                raw_nodes.append((px, "ACCUMULATE", acc_share_total * (spec.volume_weight_ratio / acc_w_sum)))
-            anchor_idx = len(raw_nodes)
-            raw_nodes.append((anchor_px, "ANCHOR", 0.0))
-            for spec in unl_specs:
-                px = self.spec_manager.round_price(sym, entry_price * (1.0 + spec.offset_ratio))
-                raw_nodes.append((px, "UNLOAD", unl_share_total * (spec.volume_weight_ratio / unl_w_sum)))
-        else:
-            for spec in reversed(unl_specs):
-                px = self.spec_manager.round_price(sym, entry_price * (1.0 - spec.offset_ratio))
-                if px <= 0.0:
-                    return None
-                raw_nodes.append((px, "UNLOAD", unl_share_total * (spec.volume_weight_ratio / unl_w_sum)))
-            anchor_idx = len(raw_nodes)
-            raw_nodes.append((anchor_px, "ANCHOR", 0.0))
-            for spec in acc_specs:
-                px = self.spec_manager.round_price(sym, entry_price * (1.0 + spec.offset_ratio))
-                raw_nodes.append((px, "ACCUMULATE", acc_share_total * (spec.volume_weight_ratio / acc_w_sum)))
-
-        prices = [n[0] for n in raw_nodes]
-        sl_price = compute_grid_stop_loss(
-            symbol=sym,
-            side=side,
-            sorted_prices=prices,
+        sl_ratio, tp_ratio = spans
+        n_acc, n_unload = compute_interval_counts(
+            sl_ratio=sl_ratio,
+            tp_ratio=tp_ratio,
+            target_step_ratio=self.grid_cfg.target_step_ratio,
+            max_total_intervals=self.grid_cfg.max_total_intervals,
             sl_gap_steps=self.grid_cfg.sl_gap_steps,
-            sl_extra_offset_ratio=self.grid_cfg.sl_extra_offset_ratio,
-            spec_manager=self.spec_manager,
-        )
-        if sl_price is None:
-            return None
-
-        acc_price_shares = [(px, sh) for px, role, sh in raw_nodes if role == "ACCUMULATE"]
-        notional_usd = self.sizer.compute_grid_notional_usd(
-            equity_usd=equity_usd,
-            confidence_multiplier=confidence_multiplier,
-            entry_price=anchor_px,
-            stop_loss_price=sl_price,
-            initial_capital_share=unl_share_total,
-            accumulate_price_shares=acc_price_shares,
         )
 
-        levels: List[GridLevelState] = []
-        unload_qtys: List[float] = []
-        all_qtys: List[float] = []
-        for idx, (px, role, cap_share) in enumerate(raw_nodes):
-            if role == "ANCHOR":
-                levels.append(
-                    GridLevelState(
-                        index=idx,
-                        price=px,
-                        role="ANCHOR",
-                        order_side=None,
-                        base_qty=0.0,
-                        order_qty=0.0,
-                        volume_share_ratio=None,
-                        status="IDLE",
-                    )
-                )
-                continue
-            ref_px = anchor_px if role == "UNLOAD" else px
-            qty = self.spec_manager.round_qty(sym, (notional_usd * cap_share) / ref_px)
-            o_side = (
-                ("BUY" if role == "ACCUMULATE" else "SELL")
-                if side == "LONG"
-                else ("SELL" if role == "ACCUMULATE" else "BUY")
+        bp = self._assemble_blueprint(
+            sym, side, entry_price, entry_atr, sl_ratio, tp_ratio, n_acc, n_unload, equity_usd, size_multiplier
+        )
+        if self.grid_cfg.atr_cap_mode == "strict_skip":
+            return bp
+
+        # Для cap_sl_pct и auto_widen_step: при нехватке minNotional пропорционально укрупняем шаг сетки
+        spec = self.spec_manager.get_spec(sym)
+        if spec is None:
+            return bp
+        req_notional = spec.min_notional_usd * (1.0 + self.min_notional_safety_ratio)
+        ratio_unl = tp_ratio / (sl_ratio + tp_ratio)
+        cur_total = n_acc + n_unload
+
+        while cur_total >= 2:
+            if bp is not None:
+                min_lvl_notional = min(lvl.base_qty * lvl.price for lvl in bp.levels if lvl.role != "ANCHOR")
+                if bp.single_level_qty >= spec.min_qty and min_lvl_notional >= req_notional:
+                    return bp
+            cur_total -= 1
+            if cur_total < 2:
+                break
+            n_u = max(1, min(cur_total - 1, int(round(cur_total * ratio_unl))))
+            n_a = max(1, cur_total - n_u)
+            bp = self._assemble_blueprint(
+                sym, side, entry_price, entry_atr, sl_ratio, tp_ratio, n_a, n_u, equity_usd, size_multiplier
             )
-            if role == "UNLOAD":
-                unload_qtys.append(qty)
-            all_qtys.append(qty)
-            levels.append(
-                GridLevelState(
-                    index=idx,
-                    price=px,
-                    role=role,  # type: ignore[arg-type]
-                    order_side=o_side,  # type: ignore[arg-type]
-                    base_qty=qty,
-                    order_qty=qty,
-                    volume_share_ratio=cap_share,
-                    status="IDLE",
-                )
-            )
-
-        if not unload_qtys or min(all_qtys) <= 0.0:
-            return None
-
-        # Присваиваем anchor минимальный base_qty на случай будущего пинг-понг сдвига
-        min_lvl_qty = min(all_qtys)
-        levels[anchor_idx].base_qty = min_lvl_qty
-        initial_qty = self.spec_manager.round_qty(sym, sum(unload_qtys))
-
-        return GridBlueprint(
-            symbol=sym,
-            side=side,
-            grid_mode="custom_json",
-            zone_ratio_mode=zone_ratio_mode,
-            unload_zone_ratio=unl_share_total,
-            entry_price=anchor_px,
-            allocated_notional_usd=notional_usd,
-            initial_entry_qty=initial_qty,
-            single_level_qty=min_lvl_qty,
-            anchor_index=anchor_idx,
-            lower_price=prices[0],
-            upper_price=prices[-1],
-            stop_loss_price=sl_price,
-            levels=levels,
-        )
+        return bp
 
 
 class GridBuilderFactory:
+    """Фабрика билдеров сетки (единая точка создания AtrRangeGridBuilder)."""
+
     @staticmethod
-    def create(grid_cfg: GridConfig, sizer: GridCapitalSizer, spec_manager: SpecManager) -> BaseGridBuilder:
-        if grid_cfg.mode == "arithmetic":
-            return ArithmeticGridBuilder(grid_cfg, sizer, spec_manager)
-        if grid_cfg.mode == "custom_json":
-            return CustomJsonGridBuilder(grid_cfg, sizer, spec_manager)
+    def create(
+        grid_cfg: GridConfig,
+        sizer: GridCapitalSizer,
+        spec_manager: SpecManager,
+        min_notional_safety_ratio: float = 0.05,
+    ) -> AtrRangeGridBuilder:
+        if grid_cfg.mode == "atr_range":
+            return AtrRangeGridBuilder(grid_cfg, sizer, spec_manager, min_notional_safety_ratio)
         raise ValueError(f"Unsupported grid.mode: '{grid_cfg.mode}'")

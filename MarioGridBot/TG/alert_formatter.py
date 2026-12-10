@@ -20,7 +20,7 @@ def format_domain_event_html(event: DomainEvent) -> Optional[str]:
         tot = max(1, event.total_levels - 1)
         return (
             f"🕸 <b>GRID OPEN {event.symbol} {event.side}</b> "
-            f"(<code>{event.grid_mode}</code> | <code>{event.zone_ratio_mode}</code>)\n"
+            f"(<code>{event.grid_mode}</code> | <code>{event.atr_cap_mode}</code>)\n"
             f"ТВХ: <code>{event.entry_price:.6g}</code> | Qty: <code>{event.entry_qty}</code> | "
             f"Бюджет: <code>${event.allocated_notional_usd:.2f}</code>\n"
             f"Сетка: <code>{event.lower_price:.6g} .. {event.upper_price:.6g}</code> | "
@@ -65,7 +65,7 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
         lines.append("")
         lines.append(f"🎯 <b>Слот:</b> <code>{snap.slot_id}</code> (<code>{snap.strategy_id}</code>)")
         lines.append(
-            f"Режим сетки: <code>{snap.grid_mode}</code> | Зоны: <code>{snap.zone_ratio_mode}</code> | "
+            f"Режим сетки: <code>{snap.grid_mode}</code> | ATR-cap: <code>{snap.atr_cap_mode}</code> | "
             f"Hedge: <code>{snap.hedge_mode}</code>"
         )
         lines.append(f"Сайзинг: <code>{snap.sizing_mode}</code> | Монет в пуле: <code>{snap.symbols_count}</code>")

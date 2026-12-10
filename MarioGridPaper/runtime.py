@@ -27,9 +27,9 @@ from MarioGridBot.CORE.events import ActiveGridBrief, DomainEvent, PriceTick, St
 from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
 from MarioGridBot.CORE.FSM.reconciler import ExchangeReconciler
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
+from MarioGridBot.CORE.GRID.grid_rebuilder import GridRangeRebuilder
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
-from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
 from MarioGridBot.CORE.MARKOV.market_sentinel import MarketSentinel
 from MarioGridBot.CORE.MARKOV.portfolio_risk_guard import PortfolioRiskGuard
 from MarioGridBot.CORE.MARKOV.signal_engine import MarkovSignalEngine
@@ -172,7 +172,7 @@ class MarioGridPaperRuntime:
             strategy_id=p.strategy_id,
             uds_connected=True,  # локальный PaperGridBroker всегда активен
             grid_mode=p.grid.mode,
-            zone_ratio_mode=p.zone_ratio.mode,
+            atr_cap_mode=p.grid.atr_cap_mode,
             hedge_mode=p.hedge_mode,
             sizing_mode=p.sizing.mode,
             symbols_count=len(p.symbols),
@@ -301,13 +301,16 @@ class MarioGridPaperRuntime:
                 store=analytics_store,
                 extrema_flush_sec=float(an_cfg["extrema_flush_sec"]),
             )
-            hist_len = max(p.zone_ratio.vpvr_lookback_candles, p.zone_ratio.extremes_lookback_candles, 150) + 50
-            aggregator = CandleAggregator(p.markov.candle_timeframe, history_maxlen=hist_len)
+            aggregator = CandleAggregator(p.markov.candle_timeframe, history_maxlen=200)
             markov_engine = MarkovSignalEngine(p.markov, p.symbols)
             market_sentinel = MarketSentinel(p.market_sentinel, p.symbols)
             portfolio_risk_guard = PortfolioRiskGuard(p.portfolio_risk, p.start_balance_usd)
-            zone_resolver = ZoneRatioResolverFactory.create(p.zone_ratio)
-            grid_builder = GridBuilderFactory.create(p.grid, GridCapitalSizer(p.sizing), spec_manager)
+            grid_builder = GridBuilderFactory.create(
+                p.grid, GridCapitalSizer(p.sizing), spec_manager, bf_cfg.min_notional_safety_ratio
+            )
+            grid_rebuilder = GridRangeRebuilder(
+                p.grid, spec_manager, bf_cfg.min_notional_safety_ratio, bf_cfg.qty_zero_epsilon
+            )
             grid_validator = GridValidator(spec_manager, bf_cfg.min_notional_safety_ratio)
             healer = GridTopologyHealer(
                 spec_manager=spec_manager,
@@ -320,7 +323,6 @@ class MarioGridPaperRuntime:
                 broker=broker,
                 spec_manager=spec_manager,
                 runtime_store=runtime_store,
-                zone_resolver=zone_resolver,
                 grid_builder=grid_builder,
                 grid_validator=grid_validator,
                 topology_healer=healer,
@@ -332,6 +334,7 @@ class MarioGridPaperRuntime:
                 liquidation_retry_delay_sec=0.0,
                 market_sentinel=market_sentinel,
                 portfolio_risk_guard=portfolio_risk_guard,
+                grid_rebuilder=grid_rebuilder,
             )
             broker.set_stream_callbacks(fsm.on_position_update, fsm.on_order_trade_update)
             reconciler = ExchangeReconciler(fsm)
@@ -458,6 +461,7 @@ class MarioGridPaperRuntime:
             slot.fsm.on_price_tick(sym, candle.close)
             slot.broker.update_price(sym, candle.close)
             signal = slot.markov_engine.update_and_evaluate(sym, candle)
+            await slot.fsm.maybe_rebuild_grids(sym, slot.markov_engine.get_atr(sym), candle.close, candle.close_ts_ms)
             if signal is not None:
                 await slot.fsm.handle_markov_signal(signal, slot.aggregator.get_recent_candles(sym))
 

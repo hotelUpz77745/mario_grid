@@ -188,7 +188,8 @@ class GridAnalyticsManager:
                     "grid_fills_count": gs.grid_fills_count,
                     "unrealized_pnl_usd": round(unr, 4),
                     "grid_mode": gs.grid_mode,
-                    "zone_ratio_mode": gs.zone_ratio_mode,
+                    "atr_cap_mode": gs.atr_cap_mode,
+                    "rebuilds_count": gs.rebuilds_count,
                 }
             )
 

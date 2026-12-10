@@ -34,7 +34,7 @@ class CycleFinalizer:
         qty_zero_epsilon: float,
         taker_fee_rate: float,
         default_grid_mode: str,
-        default_zone_mode: str,
+        default_atr_cap_mode: str,
         spec_manager: Optional[SpecManager] = None,
         liquidation_max_attempts: int = 3,
         liquidation_retry_delay_sec: float = 0.35,
@@ -47,7 +47,7 @@ class CycleFinalizer:
         self.qty_zero_epsilon = float(qty_zero_epsilon)
         self.taker_fee_rate = float(taker_fee_rate)
         self.default_grid_mode = str(default_grid_mode)
-        self.default_zone_mode = str(default_zone_mode)
+        self.default_atr_cap_mode = str(default_atr_cap_mode)
         self.liquidation_max_attempts = max(1, int(liquidation_max_attempts))
         self.liquidation_retry_delay_sec = max(0.0, float(liquidation_retry_delay_sec))
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
@@ -251,7 +251,7 @@ class CycleFinalizer:
             exit_price=exit_price,
             allocated_notional_usd=alloc_usd,
             grid_mode=state.grid_mode or self.default_grid_mode,
-            zone_ratio_mode=state.zone_ratio_mode or self.default_zone_mode,
+            atr_cap_mode=state.atr_cap_mode or self.default_atr_cap_mode,
             grid_fills_count=state.grid_fills_count,
             gross_pnl_usd=round(gross_pnl, 6),
             fees_usd=round(fees_usd, 6),
@@ -259,4 +259,7 @@ class CycleFinalizer:
             net_pnl_usd=round(net_pnl, 6),
             exit_reason=reason,
             exit_detail=detail,
+            initial_entry_qty=float(state.initial_entry_qty or 0.0),
+            initial_sl_risk_usd=float(state.initial_sl_risk_usd or 0.0),
+            rebuilds_count=int(state.rebuilds_count),
         )

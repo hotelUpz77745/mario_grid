@@ -105,8 +105,8 @@
         "markov_grid_main": {
             "enabled": true,
             "_desc_enabled": "Включение данного торгового слота",
-            "passport": "markov_grid_arith_vpvr_er25_hedge.json",
-            "_desc_passport": "Имя файла паспорта стратегии из CFG/strategies/ (единственный боевой паспорт: markov_grid_arith_vpvr_er25_hedge.json)",
+            "passport": "atr_grid_5x30_curpx_r3d.json",
+            "_desc_passport": "Имя файла паспорта стратегии из CFG/strategies/ (5Y чемпион ADR-014: atr_grid_5x30_curpx_r3d.json)",
             "api_key_name": "API_KEY",
             "_desc_api_key_name": "Имя переменной API-ключа в корневом .env",
             "api_secret_name": "API_SECRET",

@@ -26,7 +26,6 @@ from MarioGridBot.CORE.FSM.reconciler import ExchangeReconciler
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
-from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
 from MarioGridBot.CORE.models import (
     GridLevelState,
     GridPositionState,
@@ -87,7 +86,7 @@ class TestProductionHardening(unittest.IsolatedAsyncioTestCase):
         slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_main"])
         slot_cfg["symbols"] = ["SOLUSDT"]
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "hardening_slot", slot_cfg
+            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "hardening_slot", slot_cfg
         )
         specs = SpecManager(
             specs_cfg={"SOLUSDT": {"tick_size": "0.01", "step_size": "0.01", "min_qty": "0.01", "min_notional_usd": 5.0}}
@@ -101,8 +100,7 @@ class TestProductionHardening(unittest.IsolatedAsyncioTestCase):
             broker=ex,
             spec_manager=specs,
             runtime_store=store,
-            zone_resolver=ZoneRatioResolverFactory.create(passport.zone_ratio),
-            grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs),
+            grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
             grid_validator=GridValidator(specs, min_notional_safety_ratio=0.05),
             topology_healer=GridTopologyHealer(specs, True, 0.05, 1e-8),
             analytics=analytics,

@@ -1,5 +1,5 @@
 # Path: MarioGridBot/tests/test_grid_and_zones.py
-# Role: Тесты 5 стратегий ZoneRatioResolver (вкл. VPVR/PVVR), Arithmetic/Custom Fibonacci GridBuilder, 3 режимов сайзинга и GridValidator
+# Role: Тесты ATR-диапазонного билдера (3 политики высокого ATR, 2:4 R:R, сайзинг) и 3-дневного GridRangeRebuilder (current_price/entry_price, храповик SL, риск-лимит)
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ from pathlib import Path
 
 os.environ["MARIOGRID_SILENT"] = "1"
 
-from MarioGridBot.CORE.config_loader import SizingConfig, StrictConfigLoader, ZoneRatioConfig
+from MarioGridBot.CORE.config_loader import SizingConfig, StrictConfigLoader
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
+from MarioGridBot.CORE.GRID.grid_rebuilder import GridRangeRebuilder, MS_PER_DAY
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
-from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory, compute_ohlcv_vpvr
-from MarioGridBot.CORE.models import Candle, MarkovSignalEvent
+from MarioGridBot.CORE.models import GridPositionState, PositionLifecycleState
 from MarioGridBot.CORE.spec_manager import SpecManager
 
 
@@ -32,155 +32,158 @@ def _make_spec_manager() -> SpecManager:
     )
 
 
-def _make_candles_with_high_volume_band(low_band: float, high_band: float, count: int = 120) -> list[Candle]:
-    bars: list[Candle] = []
-    ts = 1_700_000_000_000
-    for i in range(count):
-        # 70% объёма сконцентрировано в диапазоне [low_band..high_band] (100..110), редкие хвосты 90..125
-        if i % 5 == 0:
-            lo, hi, vol = 90.0, 96.0, 100.0
-        elif i % 5 == 4:
-            lo, hi, vol = 116.0, 125.0, 100.0
-        else:
-            lo, hi, vol = low_band, high_band, 2000.0
-        mid = (lo + hi) * 0.5
-        bars.append(Candle("SOLUSDT", ts, ts + 14_400_000, lo, hi, lo, mid, vol))
-        ts += 14_400_000
-    return bars
-
-
-class TestGridAndZones(unittest.TestCase):
+class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
     def setUp(self) -> None:
         self.app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
         self.slot_cfg = self.app_cfg["active_strategies"]["markov_grid_main"]
         self.specs = _make_spec_manager()
 
-    def _sig(self, side: str = "LONG", net_score: float = 0.5, pers: float = 0.85) -> MarkovSignalEvent:
-        return MarkovSignalEvent(
-            symbol="SOLUSDT",
-            side=side,  # type: ignore[arg-type]
-            signal_ts_ms=1_700_000_000_000,
-            ref_price=100.0,
-            regime_state="BULL" if side == "LONG" else "BEAR",
-            net_score_ratio=net_score if side == "LONG" else -net_score,
-            persistence_ratio=pers,
-            confidence_multiplier=1.0,
-            entry_atr=2.0,
-            efficiency_ratio=0.35,
-        )
-
-    def test_zone_ratio_resolvers_all_modes_including_vpvr(self) -> None:
-        bars = _make_candles_with_high_volume_band(100.0, 110.0, 120)
-        vpvr = compute_ohlcv_vpvr(bars, num_bins=24, value_area_ratio=0.70)
-        self.assertIsNotNone(vpvr)
-        assert vpvr is not None
-        self.assertGreaterEqual(vpvr["poc"], 99.0)
-        self.assertLessEqual(vpvr["poc"], 111.0)
-
+    def test_atr_builder_2x4_geometry_and_risk_parity_long_short(self) -> None:
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "s1", self.slot_cfg
+            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "s1", self.slot_cfg
         )
-        vpvr_resolver = ZoneRatioResolverFactory.create(passport.zone_ratio)
-
-        # LONG ниже VAL (93.0) должен получить большую долю разгрузки вверх, чем LONG выше VAH (122.0)
-        res_discount = vpvr_resolver.resolve("LONG", 93.0, self._sig("LONG"), bars)
-        res_overbought = vpvr_resolver.resolve("LONG", 122.0, self._sig("LONG"), bars)
-        self.assertGreater(res_discount.unload_zone_ratio, res_overbought.unload_zone_ratio)
-
-        # Зеркально для SHORT: выше VAH (122.0) > ниже VAL (93.0)
-        res_s_top = vpvr_resolver.resolve("SHORT", 122.0, self._sig("SHORT"), bars)
-        res_s_bot = vpvr_resolver.resolve("SHORT", 93.0, self._sig("SHORT"), bars)
-        self.assertGreater(res_s_top.unload_zone_ratio, res_s_bot.unload_zone_ratio)
-
-        # Markov strength: сильный тренд даёт большую долю разгрузки, чем слабый
-        zr_ms = dataclasses.replace(passport.zone_ratio, mode="markov_strength")
-        ms_res = ZoneRatioResolverFactory.create(zr_ms)
-        r_strong = ms_res.resolve("LONG", 105.0, self._sig("LONG", net_score=0.7, pers=0.9), bars)
-        r_weak = ms_res.resolve("LONG", 105.0, self._sig("LONG", net_score=0.16, pers=0.5), bars)
-        self.assertGreater(r_strong.unload_zone_ratio, r_weak.unload_zone_ratio)
-
-        # Hybrid лежит строго в границах [min, max]
-        zr_hyb = dataclasses.replace(passport.zone_ratio, mode="hybrid")
-        hyb_res = ZoneRatioResolverFactory.create(zr_hyb).resolve("LONG", 105.0, self._sig("LONG"), bars)
-        self.assertGreaterEqual(hyb_res.unload_zone_ratio, zr_hyb.min_unload_zone_ratio)
-        self.assertLessEqual(hyb_res.unload_zone_ratio, zr_hyb.max_unload_zone_ratio)
-
-    def test_arithmetic_builder_long_short_and_sl_gap(self) -> None:
-        passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "s1", self.slot_cfg
-        )
-        sizer = GridCapitalSizer(passport.sizing)
-        builder = GridBuilderFactory.create(passport.grid, sizer, self.specs)
+        builder = GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), self.specs, 0.05)
         validator = GridValidator(self.specs, min_notional_safety_ratio=0.05)
 
+        # ATR=2.0 при цене 100.0 -> sl_span=4% (SL=96/104), tp_span=8% (edge=108/92), target_step=1%
         for side in ("LONG", "SHORT"):
-            bp = builder.build("SOLUSDT", side, 100.0, 0.625, "static", 1000.0, 1.0)  # type: ignore[arg-type]
+            bp = builder.build("SOLUSDT", side, 100.0, 2.0, 1000.0, 1.0)  # type: ignore[arg-type]
             self.assertIsNotNone(bp)
             assert bp is not None
             self.assertTrue(validator.validate(bp).ok)
-            # 8 интервалов = 9 ценовых точек
-            self.assertEqual(len(bp.levels), 9)
-            # SL с +1 шагом сетки за внешним краем закупки (шаг = 1.2)
+            acc_cnt = sum(1 for l in bp.levels if l.role == "ACCUMULATE")
+            unl_cnt = sum(1 for l in bp.levels if l.role == "UNLOAD")
+            # 4% SL с зазором 1 шаг -> 3 уровня закупки; 8% TP -> 8 уровней разгрузки
+            self.assertEqual(acc_cnt, 3)
+            self.assertEqual(unl_cnt, 8)
+            self.assertAlmostEqual(bp.initial_entry_qty, unl_cnt * bp.single_level_qty, places=6)
             if side == "LONG":
-                self.assertAlmostEqual(bp.stop_loss_price, bp.lower_price - 1.2, places=2)
-                unload_cnt = sum(1 for l in bp.levels if l.role == "UNLOAD")
-                self.assertEqual(unload_cnt, 5)  # 62.5% из 8 = 5 уровней вверх, 3 вниз
-                self.assertAlmostEqual(bp.initial_entry_qty, unload_cnt * bp.single_level_qty, places=6)
+                self.assertAlmostEqual(bp.stop_loss_price, 96.0, places=2)
+                self.assertAlmostEqual(bp.upper_price, 108.0, places=2)
+                self.assertGreater(bp.lower_price, bp.stop_loss_price)
             else:
-                self.assertAlmostEqual(bp.stop_loss_price, bp.upper_price + 1.2, places=2)
-                unload_cnt = sum(1 for l in bp.levels if l.role == "UNLOAD")
-                self.assertEqual(unload_cnt, 5)
-                self.assertAlmostEqual(bp.initial_entry_qty, unload_cnt * bp.single_level_qty, places=6)
+                self.assertAlmostEqual(bp.stop_loss_price, 104.0, places=2)
+                self.assertAlmostEqual(bp.lower_price, 92.0, places=2)
+                self.assertLess(bp.upper_price, bp.stop_loss_price)
+            # Точный риск до SL близок к 2.5% ($25) при equity=$1000
+            self.assertGreater(bp.initial_sl_risk_usd, 18.0)
+            self.assertLess(bp.initial_sl_risk_usd, 35.0)
 
-    def test_custom_fibonacci_builder_and_risk_parity_exact_math(self) -> None:
-        base = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "s_fibo", self.slot_cfg
+    def test_three_high_atr_cap_policies(self) -> None:
+        # Экстремальный ATR = 12.0 при цене 100.0 -> raw SL = 24%, raw TP = 48%
+        p_cap = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "s_cap", self.slot_cfg
         )
-        passport = dataclasses.replace(base, grid=dataclasses.replace(base.grid, mode="custom_json"))
-        sizer = GridCapitalSizer(passport.sizing)
-        builder = GridBuilderFactory.create(passport.grid, sizer, self.specs)
-        validator = GridValidator(self.specs, min_notional_safety_ratio=0.05)
+        bp_cap = GridBuilderFactory.create(p_cap.grid, GridCapitalSizer(p_cap.sizing), self.specs, 0.05).build(
+            "SOLUSDT", "LONG", 100.0, 12.0, 1000.0, 1.0
+        )
+        assert bp_cap is not None
+        # cap_sl_pct режет SL ровно до 15% (85.0) и пропорционально сохраняет TP = 30% (130.0)
+        self.assertAlmostEqual(bp_cap.stop_loss_price, 85.0, places=2)
+        self.assertAlmostEqual(bp_cap.upper_price, 130.0, places=2)
 
-        bp = builder.build("SOLUSDT", "LONG", 100.0, 0.55, "static", 1000.0, 1.0)
-        self.assertIsNotNone(bp)
+        # auto_widen_step на ETH ($20 minNotional) с малым бюджетом $100 укрупняет шаг и проходит валидацию
+        small_sz = SizingConfig("fixed", 100.0, False, 0.1, False, 10.0, None, 100.0, 200.0, False)
+        p_widen = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "atr_grid_widen_curpx_r3d.json", "s_w", self.slot_cfg
+        )
+        bp_widen = GridBuilderFactory.create(p_widen.grid, GridCapitalSizer(small_sz), self.specs, 0.05).build(
+            "ETHUSDT", "LONG", 3000.0, 300.0, 1000.0, 1.0
+        )
+        assert bp_widen is not None
+        self.assertAlmostEqual(bp_widen.stop_loss_price, 2400.0, places=2)  # 2*ATR=20% без подрезки
+        self.assertTrue(GridValidator(self.specs, 0.05).validate(bp_widen).ok)
+        self.assertLessEqual(len(bp_widen.levels) - 1, 5)
+
+        # strict_skip на том же малом бюджете $100 не укрупняет шаг и отбраковывается GridValidator
+        p_strict = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "atr_grid_strict_curpx_r3d.json", "s_s", self.slot_cfg
+        )
+        bp_strict = GridBuilderFactory.create(p_strict.grid, GridCapitalSizer(small_sz), self.specs, 0.05).build(
+            "ETHUSDT", "LONG", 3000.0, 300.0, 1000.0, 1.0
+        )
+        assert bp_strict is not None
+        val_s = GridValidator(self.specs, 0.05).validate(bp_strict)
+        self.assertFalse(val_s.ok)
+        self.assertTrue(any("minNotional" in err for err in val_s.errors))
+
+    def test_rebuilder_current_price_ratchet_and_risk_cap(self) -> None:
+        p_cur = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "s_cur", self.slot_cfg
+        )
+        builder = GridBuilderFactory.create(p_cur.grid, GridCapitalSizer(p_cur.sizing), self.specs, 0.05)
+        rebuilder = GridRangeRebuilder(p_cur.grid, self.specs, 0.05, 1e-8)
+
+        t0 = 1_700_000_000_000
+        bp = builder.build("SOLUSDT", "LONG", 100.0, 2.0, 1000.0, 1.0)
         assert bp is not None
-        self.assertTrue(validator.validate(bp).ok)
-        # 3 acc + 1 anchor + 3 unload = 7 уровней (из блока custom_json паспорта)
-        self.assertEqual(len(bp.levels), 7)
-        self.assertEqual(bp.anchor_index, 3)
-        # Проверяем точный убыток на SL при полном наборе всех закупочных уровней (~$25 риск)
-        loss_at_sl = bp.initial_entry_qty * (bp.entry_price - bp.stop_loss_price)
-        for lvl in bp.levels:
+        st = GridPositionState(symbol="SOLUSDT", side="LONG")
+        st.apply_opened_grid(
+            fill_px=100.0, fill_qty=bp.initial_entry_qty, allocated_notional_usd=bp.allocated_notional_usd,
+            grid_mode=bp.grid_mode, atr_cap_mode=bp.atr_cap_mode, entry_atr=2.0,
+            initial_sl_risk_usd=bp.initial_sl_risk_usd, lower_price=bp.lower_price, upper_price=bp.upper_price,
+            stop_loss_price=bp.stop_loss_price, anchor_index=bp.anchor_index, single_level_qty=bp.single_level_qty,
+            levels=bp.levels, entry_fee_usd=0.1, opened_ts_ms=t0,
+        )
+        st.lifecycle = PositionLifecycleState.ACTIVE
+
+        # Раньше 3 дней ребилд не срабатывает
+        self.assertEqual(rebuilder.plan_rebuild(st, 104.0, 3.0, t0 + 2 * MS_PER_DAY).action, "SKIP")
+
+        # Через 3 дня: цена ушла вниз к 98, ATR расширился до 5.0 -> с sl_ratchet_only=True SL НЕ опускается ниже 96.0!
+        plan_ratchet = rebuilder.plan_rebuild(st, 98.0, 5.0, t0 + 3 * MS_PER_DAY)
+        self.assertEqual(plan_ratchet.action, "REBUILD")
+        self.assertGreaterEqual(plan_ratchet.stop_loss_price, 96.0)
+        # Суммарный объём разгрузки точно равен текущему остатку position_qty
+        unl_sum = sum(l.order_qty for l in plan_ratchet.levels if l.role == "UNLOAD")
+        self.assertAlmostEqual(unl_sum, st.position_qty, places=2)
+        # Суммарный риск позы + новых уровней закупки не превышает initial_sl_risk_usd * (1 + 2%)
+        acc_risk = sum(max(0.0, l.price - plan_ratchet.stop_loss_price) * l.order_qty for l in plan_ratchet.levels if l.role == "ACCUMULATE")
+        pos_risk = max(0.0, (st.avg_entry_price or 100.0) - plan_ratchet.stop_loss_price) * st.position_qty
+        self.assertLessEqual(pos_risk + acc_risk, bp.initial_sl_risk_usd * 1.021)
+
+        # Цена выросла до 108, ATR=2.0 -> SL подтягивается вверх к 104.0 (в прибыль!)
+        plan_up = rebuilder.plan_rebuild(st, 108.0, 2.0, t0 + 3 * MS_PER_DAY)
+        self.assertEqual(plan_up.action, "REBUILD")
+        self.assertAlmostEqual(plan_up.stop_loss_price, 104.0, places=2)
+
+    def test_rebuilder_entry_price_mode_and_close_tp_sl(self) -> None:
+        p_ent = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "atr_grid_cap15_entry_r3d.json", "s_ent", self.slot_cfg
+        )
+        builder = GridBuilderFactory.create(p_ent.grid, GridCapitalSizer(p_ent.sizing), self.specs, 0.05)
+        rebuilder = GridRangeRebuilder(p_ent.grid, self.specs, 0.05, 1e-8)
+
+        t0 = 1_700_000_000_000
+        bp = builder.build("SOLUSDT", "LONG", 100.0, 2.0, 1000.0, 1.0)
+        assert bp is not None
+        st = GridPositionState(symbol="SOLUSDT", side="LONG")
+        st.apply_opened_grid(
+            fill_px=100.0, fill_qty=bp.initial_entry_qty, allocated_notional_usd=bp.allocated_notional_usd,
+            grid_mode=bp.grid_mode, atr_cap_mode=bp.atr_cap_mode, entry_atr=2.0,
+            initial_sl_risk_usd=bp.initial_sl_risk_usd, lower_price=bp.lower_price, upper_price=bp.upper_price,
+            stop_loss_price=bp.stop_loss_price, anchor_index=bp.anchor_index, single_level_qty=bp.single_level_qty,
+            levels=bp.levels, entry_fee_usd=0.1, opened_ts_ms=t0,
+        )
+        st.lifecycle = PositionLifecycleState.ACTIVE
+
+        # ATR сжался до 1.0 (новый TP вокруг entry=100 -> 104.0), текущая цена 105.0 -> CLOSE_TP!
+        p_tp = rebuilder.plan_rebuild(st, 105.0, 1.0, t0 + 3 * MS_PER_DAY)
+        self.assertEqual(p_tp.action, "CLOSE_TP")
+
+        # Цена 95.0 <= SL 96.0 -> CLOSE_SL!
+        p_sl = rebuilder.plan_rebuild(st, 95.0, 2.0, t0 + 3 * MS_PER_DAY)
+        self.assertEqual(p_sl.action, "CLOSE_SL")
+
+        # Внутри коридора (cur_px=102.0, ATR=2.5 -> TP=110.0) -> REBUILD с ползунком строго в 102.0 (0 маркетабельных лимиток)
+        p_mid = rebuilder.plan_rebuild(st, 102.0, 2.5, t0 + 3 * MS_PER_DAY)
+        self.assertEqual(p_mid.action, "REBUILD")
+        self.assertAlmostEqual(p_mid.levels[p_mid.cur_grid_index].price, 102.0, places=2)
+        for lvl in p_mid.levels:
             if lvl.role == "ACCUMULATE":
-                loss_at_sl += lvl.base_qty * (lvl.price - bp.stop_loss_price)
-        # Учитываем возможный кламп risk_min_notional_usd..risk_max_notional_usd
-        self.assertGreater(loss_at_sl, 15.0)
-        self.assertLess(loss_at_sl, 40.0)
-
-    def test_validator_rejects_min_notional_violation_on_eth(self) -> None:
-        small_sizing = SizingConfig(
-            mode="fixed",
-            fixed_notional_usd=50.0,  # 50 / 8 = 6.25 USDT < ETH minNotional 20 USDT!
-            fixed_apply_multipliers=False,
-            reinvest_notional_equity_ratio=0.1,
-            reinvest_apply_multipliers=False,
-            risk_per_trade_usd=10.0,
-            risk_per_trade_equity_ratio=None,
-            risk_min_notional_usd=50.0,
-            risk_max_notional_usd=200.0,
-            risk_apply_multipliers=False,
-        )
-        passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "s1", self.slot_cfg
-        )
-        builder = GridBuilderFactory.create(passport.grid, GridCapitalSizer(small_sizing), self.specs)
-        validator = GridValidator(self.specs, min_notional_safety_ratio=0.05)
-        bp = builder.build("ETHUSDT", "LONG", 3000.0, 0.5, "static", 1000.0, 1.0)
-        self.assertIsNotNone(bp)
-        assert bp is not None
-        val = validator.validate(bp)
-        self.assertFalse(val.ok)
-        self.assertTrue(any("minNotional" in err for err in val.errors))
+                self.assertLess(lvl.price, 102.0)
+            elif lvl.role == "UNLOAD":
+                self.assertGreater(lvl.price, 102.0)
 
 
 if __name__ == "__main__":

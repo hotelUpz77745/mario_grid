@@ -108,8 +108,8 @@
         "markov_grid_paper": {
             "enabled": true,
             "_desc_enabled": "Включение бумажного торгового слота",
-            "passport": "markov_grid_arith_vpvr_er25_hedge.json",
-            "_desc_passport": "Имя файла паспорта стратегии из MarioGridBot/CFG/strategies/",
+            "passport": "atr_grid_5x30_curpx_r3d.json",
+            "_desc_passport": "Имя файла паспорта стратегии из MarioGridBot/CFG/strategies/ (5Y чемпион ADR-014)",
             "api_key_name": "PAPER",
             "_desc_api_key_name": "Виртуальный идентификатор аккаунта бумажного брокера (биржевые ключи не используются)",
             "api_secret_name": "PAPER",

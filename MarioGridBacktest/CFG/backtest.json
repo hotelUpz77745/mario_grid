@@ -82,7 +82,11 @@
         }
     },
     "passports": [
-        "markov_grid_arith_vpvr_er25_hedge.json"
+        "atr_grid_5x30_curpx_r3d.json",
+        "atr_grid_cap15_curpx_r3d.json",
+        "atr_grid_cap15_entry_r3d.json",
+        "atr_grid_widen_curpx_r3d.json",
+        "atr_grid_strict_curpx_r3d.json"
     ],
     "symbols": [
         "ADAUSDT",

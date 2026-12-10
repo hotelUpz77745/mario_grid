@@ -20,7 +20,6 @@ from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
-from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
 from MarioGridBot.CORE.MARKOV.signal_engine import MarkovSignalEngine
 from MarioGridBot.CORE.models import Candle, MarkovSignalEvent, PositionLifecycleState
 from MarioGridBot.CORE.spec_manager import SpecManager
@@ -98,38 +97,56 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_jit_corridor_vs_raw_tick_by_tick_zero_dollar_parity(self) -> None:
-        """Доказывает математически точный $0.000000 паритет между Numba коридорным сканером и полным RAW-прогоном."""
+        """Доказывает $0.000000 паритет между Numba коридорным сканером и полным RAW-прогоном (включая 3-дневный ATR-ребилд)."""
         runner = TickBacktestRunner(BT_DIR)
-        base_passport = runner.build_passports(["markov_grid_arith_vpvr_er25_hedge"])[0]
+        base_passport = runner.build_passports(["atr_grid_cap15_curpx_r3d"])[0]
         passport = dataclasses.replace(base_passport, symbols=["SOLUSDT", "ADAUSDT"], hedge_mode=True)
         sim_cfg = SimExecutionConfig(0.0001, 0.0002, 0.0005, fill_on_touch=True, include_funding=True, qty_zero_epsilon=1e-8)
         specs = self._build_test_specs()
 
-        # 3 дня с пинг-понгом, пробоем края разгрузки на SOLUSDT и пробоем SL на ADAUSDT
-        sol_day1 = [100.0 + 2.2 * math.sin(i / 18.0) for i in range(300)]
-        sol_day2 = [100.0 + (i / 299.0) * 12.0 + 1.5 * math.sin(i / 10.0) for i in range(300)]  # уход в EDGE_TP
-        ada_day1 = [1.000 + 0.018 * math.cos(i / 20.0) for i in range(300)]
-        ada_day2 = [1.000 - (i / 299.0) * 0.14 for i in range(300)]  # пробой STOP_LOSS
+        # 4 дня: на 3-й день срабатывает плановый ATR-ребилд по SOLUSDT, затем выход в EDGE_TP; ADAUSDT бьёт STOP_LOSS
+        sol_d1 = [100.0 + 1.8 * math.sin(i / 18.0) for i in range(240)]
+        sol_d2 = [101.0 + 2.0 * math.sin(i / 16.0) for i in range(240)]
+        sol_d3 = [102.0 + 1.8 * math.cos(i / 16.0) for i in range(240)]
+        sol_d4 = [102.5 + (i / 239.0) * 16.0 + 1.2 * math.sin(i / 10.0) for i in range(240)]  # уход в EDGE_TP
+        ada_d1 = [1.000 + 0.015 * math.cos(i / 20.0) for i in range(240)]
+        ada_d2 = [1.000 - (i / 239.0) * 0.14 for i in range(240)]  # пробой STOP_LOSS
+        ada_d3 = [0.900 + 0.01 * math.sin(i / 20.0) for i in range(240)]
+        ada_d4 = [0.900 + 0.01 * math.cos(i / 20.0) for i in range(240)]
 
-        b1 = _make_synthetic_day_batch("2026-06-08", ("SOLUSDT", "ADAUSDT"), {"SOLUSDT": sol_day1, "ADAUSDT": ada_day1})
-        b2 = _make_synthetic_day_batch("2026-06-09", ("SOLUSDT", "ADAUSDT"), {"SOLUSDT": sol_day2, "ADAUSDT": ada_day2})
+        batches = [
+            _make_synthetic_day_batch("2026-06-08", ("SOLUSDT", "ADAUSDT"), {"SOLUSDT": sol_d1, "ADAUSDT": ada_d1}),
+            _make_synthetic_day_batch("2026-06-09", ("SOLUSDT", "ADAUSDT"), {"SOLUSDT": sol_d2, "ADAUSDT": ada_d2}),
+            _make_synthetic_day_batch("2026-06-10", ("SOLUSDT", "ADAUSDT"), {"SOLUSDT": sol_d3, "ADAUSDT": ada_d3}),
+            _make_synthetic_day_batch("2026-06-11", ("SOLUSDT", "ADAUSDT"), {"SOLUSDT": sol_d4, "ADAUSDT": ada_d4}),
+        ]
+        b1, b4 = batches[0], batches[-1]
+
+        # Прогреваем ATR на 20 4H-барах до старта, чтобы на 3-й день ATR был готов для ребилда
+        warm_candles: List[Candle] = []
+        w_ts = b1.day_start_ms - 20 * FOUR_H_MS
+        for k in range(20):
+            warm_candles.append(Candle("SOLUSDT", w_ts, w_ts + FOUR_H_MS, 100.0, 102.0, 98.0, 100.5, 500.0))
+            warm_candles.append(Candle("ADAUSDT", w_ts, w_ts + FOUR_H_MS, 1.0, 1.03, 0.97, 1.0, 500.0))
+            w_ts += FOUR_H_MS
 
         sig_ts1 = b1.day_start_ms + FOUR_H_MS
         precomp_signals: Dict[int, List[MarkovSignalEvent]] = {
             sig_ts1: [
-                MarkovSignalEvent("SOLUSDT", "LONG", sig_ts1, sol_day1[50], "BULL", 0.55, 0.85, 1.0, 2.0, 0.35),
-                MarkovSignalEvent("ADAUSDT", "LONG", sig_ts1, ada_day1[50], "BULL", 0.45, 0.80, 1.0, 0.03, 0.30),
+                MarkovSignalEvent("SOLUSDT", "LONG", sig_ts1, sol_d1[40], "BULL", 0.55, 0.85, 1.0, 2.5, 0.35),
+                MarkovSignalEvent("ADAUSDT", "LONG", sig_ts1, ada_d1[40], "BULL", 0.45, 0.80, 1.0, 0.03, 0.30),
             ]
         }
-        fund_d1 = [(b1.day_start_ms + 8 * 3_600_000, np.asarray([0.0003, -0.0002], dtype=np.float64))]
-        fund_d2 = [(b2.day_start_ms + 8 * 3_600_000, np.asarray([0.0004, 0.0001], dtype=np.float64))]
 
         async def _run_mode(raw: bool):
             slot = runner._build_slot(passport, sim_cfg, specs, min_notional_safety_ratio=0.05)
+            for wc in warm_candles:
+                slot.markov_engine.update_atr_only(wc.symbol, wc)
             lp = np.asarray([100.0, 1.0], dtype=np.float64)
-            await runner.process_day_batch(b1, [slot], lp, fund_d1, precompiled_signals=precomp_signals, use_jit=not raw, raw_mode=raw)
-            await runner.process_day_batch(b2, [slot], lp, fund_d2, precompiled_signals=precomp_signals, use_jit=not raw, raw_mode=raw)
-            await runner._close_open_grids_end_of_sim([slot], b2.day_end_ms)
+            for idx_b, bt in enumerate(batches):
+                f_ev = [(bt.day_start_ms + 8 * 3_600_000, np.asarray([0.0003, -0.0002], dtype=np.float64))]
+                await runner.process_day_batch(bt, [slot], lp, f_ev, precompiled_signals=precomp_signals, use_jit=not raw, raw_mode=raw)
+            await runner._close_open_grids_end_of_sim([slot], b4.day_end_ms)
             return slot
 
         slot_raw = await _run_mode(raw=True)
@@ -139,10 +156,22 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(slot_jit.metrics.cycles), len(slot_raw.metrics.cycles))
         self.assertAlmostEqual(slot_jit.fsm.get_equity_usd(), slot_raw.fsm.get_equity_usd(), places=8)
         self.assertAlmostEqual(slot_jit.fsm.realized_balance_usd, slot_raw.fsm.realized_balance_usd, places=8)
+        # Убеждаемся, что 3-дневный ATR-ребилд реально сработал на SOLUSDT и идентичен в JIT и RAW
+        self.assertGreaterEqual(sum(c.rebuilds_count for c in slot_jit.metrics.cycles), 1)
+
+        sm = slot_jit.metrics.build_summary(
+            end_equity_usd=slot_jit.fsm.get_equity_usd(), realized_balance_usd=slot_jit.fsm.realized_balance_usd,
+            open_grids_count=0, total_ticks_scanned=100, event_ticks_processed=10, period_days=4,
+        )
+        self.assertIn("avg_cycle_pnl_usd", sm)
+        self.assertIn("avg_r_multiple", sm)
+        self.assertIn("net_pingpong_alpha_usd", sm)
+        self.assertGreaterEqual(sm["rebuilds_total"], 1)
 
         for c_jit, c_raw in zip(slot_jit.metrics.cycles, slot_raw.metrics.cycles):
             self.assertEqual(c_jit.cycle_id, c_raw.cycle_id)
             self.assertEqual(c_jit.exit_reason, c_raw.exit_reason)
+            self.assertEqual(c_jit.rebuilds_count, c_raw.rebuilds_count)
             self.assertEqual(c_jit.opened_ts_ms, c_raw.opened_ts_ms)
             self.assertEqual(c_jit.closed_ts_ms, c_raw.closed_ts_ms)
             self.assertEqual(c_jit.grid_fills_count, c_raw.grid_fills_count)
@@ -152,12 +181,12 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(c_jit.funding_usd, c_raw.funding_usd, places=8)
             # Проверяем исторические часы (НЕ wall-clock time.time()!)
             self.assertGreaterEqual(c_jit.opened_ts_ms, b1.day_start_ms)
-            self.assertLessEqual(c_jit.closed_ts_ms, b2.day_end_ms)
+            self.assertLessEqual(c_jit.closed_ts_ms, b4.day_end_ms)
 
     def test_precompiler_zero_lookahead_and_exact_markov_parity(self) -> None:
         """Доказывает 0 look-ahead: усечение будущих 15 дней не меняет ни одного сигнала первых 15 дней."""
         runner = TickBacktestRunner(BT_DIR)
-        markov_cfg = runner.build_passports(["markov_grid_arith_vpvr_er25_hedge"])[0].markov
+        markov_cfg = runner.build_passports(["atr_grid_cap15_curpx_r3d"])[0].markov
         test_start = date_to_utc_start_ms("2026-06-08")
         warmup_start = test_start - 220 * DAY_MS
 
@@ -247,15 +276,14 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
         specs = self._build_test_specs()
         runner = TickBacktestRunner(BT_DIR)
         passport = dataclasses.replace(
-            runner.build_passports(["markov_grid_arith_vpvr_er25_hedge"])[0], symbols=["SOLUSDT"], hedge_mode=False
+            runner.build_passports(["atr_grid_cap15_curpx_r3d"])[0], symbols=["SOLUSDT"], hedge_mode=False
         )
         with tempfile.TemporaryDirectory() as td:
             p_cfg = PaperBrokerConfig(0.0001, 0.0002, 0.0005, fill_on_touch=True)
             paper_b = PaperGridBroker("p", p_cfg, specs, PaperBrokerStore(Path(td) / "pb"), 1e-8)
             paper_fsm = PositionLifecycleFSM(
                 passport, paper_b, specs, RuntimeStateStore(Path(td) / "rt"),
-                ZoneRatioResolverFactory.create(passport.zone_ratio),
-                GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs),
+                GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
                 GridValidator(specs, 0.05), GridTopologyHealer(specs, True, 0.05, 1e-8),
                 None, 1e-8, 0.0005, income_collector=paper_b, liquidation_retry_delay_sec=0.0,
             )
@@ -269,8 +297,7 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
             sim_b.sim_now_ms = 1_780_876_800_000
             sim_fsm = PositionLifecycleFSM(
                 passport, sim_b, specs, InMemoryRuntimeStore(),
-                ZoneRatioResolverFactory.create(passport.zone_ratio),
-                GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs),
+                GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
                 GridValidator(specs, 0.05), GridTopologyHealer(specs, True, 0.05, 1e-8),
                 None, 1e-8, 0.0005, income_collector=sim_b, liquidation_retry_delay_sec=0.0, clock_ms=sim_b.clock_ms,
             )
@@ -360,7 +387,7 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
     async def test_jit_vs_raw_parity_with_sentinel_and_portfolio_risk_guard(self) -> None:
         """Доказывает $0.000000 паритет JIT vs RAW при включённых MarketSentinel(BTC) и PortfolioRiskGuard."""
         runner = TickBacktestRunner(BT_DIR)
-        base_p = runner.build_passports(["markov_grid_arith_vpvr_er25_hedge"])[0]
+        base_p = runner.build_passports(["atr_grid_cap15_curpx_r3d"])[0]
         pr_on = dataclasses.replace(base_p.portfolio_risk, enabled=True, max_same_side_grids=1, dd_throttle_enabled=True, funding_guard_enabled=True)
         ms_on = dataclasses.replace(base_p.market_sentinel, enabled=True, btc_sentiment_enabled=True, btc_ema_period=10)
         passport = dataclasses.replace(base_p, symbols=["SOLUSDT", "ADAUSDT"], hedge_mode=False, portfolio_risk=pr_on, market_sentinel=ms_on)

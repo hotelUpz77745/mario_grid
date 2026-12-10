@@ -20,7 +20,7 @@ class JsonCsvAnalyticsStore:
     """
 
     _CSV_HEADER = [
-        "CycleID", "OpenUTC", "CloseUTC", "Symbol", "Side", "GridMode", "ZoneMode",
+        "CycleID", "OpenUTC", "CloseUTC", "Symbol", "Side", "GridMode", "AtrCapMode",
         "EntryPrice", "ExitPrice", "BudgetUSD", "GridFills",
         "GrossPnLUSD", "FeesUSD", "FundingUSD", "NetPnLUSD", "ExitReason", "EquityUSD",
     ]
@@ -72,7 +72,7 @@ class JsonCsvAnalyticsStore:
                 w.writerow(self._CSV_HEADER)
             w.writerow(
                 [
-                    rec.cycle_id, o_str, c_str, rec.symbol, rec.side, rec.grid_mode, rec.zone_ratio_mode,
+                    rec.cycle_id, o_str, c_str, rec.symbol, rec.side, rec.grid_mode, rec.atr_cap_mode,
                     round(rec.entry_price, 6), round(rec.exit_price, 6), round(rec.allocated_notional_usd, 2),
                     int(rec.grid_fills_count), round(rec.gross_pnl_usd, 4), round(rec.fees_usd, 4),
                     round(rec.funding_usd, 4), round(rec.net_pnl_usd, 4), rec.exit_reason, round(equity_after, 4),

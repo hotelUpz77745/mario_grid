@@ -24,7 +24,6 @@ from MarioGridBot.CORE.FSM.reconciler import ExchangeReconciler
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
-from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
 from MarioGridBot.CORE.models import Candle, MarkovSignalEvent, PositionLifecycleState, SideType
 from MarioGridBot.CORE.spec_manager import SpecManager
 from MarioGridBot.STORAGE.analytics_store import JsonCsvAnalyticsStore
@@ -205,7 +204,7 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
         slot_cfg["symbols"] = ["SOLUSDT", "ADAUSDT"]
         slot_cfg["max_open_grids"] = max_open_grids
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "test_slot", slot_cfg
+            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "test_slot", slot_cfg
         )
         passport = dataclasses.replace(passport, hedge_mode=hedge_mode)
 
@@ -237,8 +236,7 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
             broker=ex,
             spec_manager=specs,
             runtime_store=store,
-            zone_resolver=ZoneRatioResolverFactory.create(passport.zone_ratio),
-            grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs),
+            grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
             grid_validator=GridValidator(specs, min_notional_safety_ratio=0.05),
             topology_healer=GridTopologyHealer(specs, True, 0.05, 1e-8),
             analytics=analytics,
@@ -438,6 +436,26 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(ex.open_orders), 0)
             self.assertEqual(analytics.state["cycles_total"], 1)
             self.assertEqual(analytics.state["exit_reasons"].get("EXTERNAL_CLOSE"), 1)
+
+    async def test_periodic_3day_atr_rebuild_replaces_limits_and_updates_sl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fsm, _, ex, _, _ = self._build_stack(Path(td))
+            self.assertTrue(await fsm.handle_markov_signal(self._signal("SOLUSDT", "LONG", 100.0), []))
+            st = fsm.states["SOLUSDT"]["LONG"]
+            old_ids = {l.order_id for l in st.levels if l.order_id is not None}
+            old_sl = st.stop_loss_price or 0.0
+            assert st.opened_ts_ms is not None
+
+            # Через 3 дня при цене 105.0 и ATR=2.0 -> отменяет старые лимитки, ставит новые и подтягивает SL вверх
+            ex.prices["SOLUSDT"] = 105.0
+            fsm.on_price_tick("SOLUSDT", 105.0)
+            actions = await fsm.maybe_rebuild_grids("SOLUSDT", 2.0, 105.0, st.opened_ts_ms + 3 * 86_400_000)
+            self.assertEqual(actions, 1)
+            self.assertEqual(st.rebuilds_count, 1)
+            self.assertGreater(st.stop_loss_price or 0.0, old_sl)
+            new_ids = {l.order_id for l in st.levels if l.order_id is not None}
+            self.assertTrue(old_ids.isdisjoint(new_ids))
+            self.assertEqual(set(ex.open_orders.keys()), new_ids)
 
 
 if __name__ == "__main__":

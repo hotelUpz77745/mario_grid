@@ -15,9 +15,9 @@ from MarioGridBot.CORE.candle_aggregator import CandleAggregator
 from MarioGridBot.CORE.config_loader import StrategyPassport, StrictConfigLoader
 from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
+from MarioGridBot.CORE.GRID.grid_rebuilder import GridRangeRebuilder
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
-from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
 from MarioGridBot.CORE.MARKOV.market_sentinel import MarketSentinel
 from MarioGridBot.CORE.MARKOV.portfolio_risk_guard import PortfolioRiskGuard
 from MarioGridBot.CORE.MARKOV.signal_engine import MarkovSignalEngine
@@ -164,13 +164,16 @@ class TickBacktestRunner:
         metrics = BacktestMetricsCollector(
             passport.slot_id, passport.strategy_id, passport.start_balance_usd, passport.symbols
         )
-        hist_len = max(passport.zone_ratio.vpvr_lookback_candles, passport.zone_ratio.extremes_lookback_candles, 150) + 50
-        aggregator = CandleAggregator(passport.markov.candle_timeframe, history_maxlen=hist_len)
+        aggregator = CandleAggregator(passport.markov.candle_timeframe, history_maxlen=200)
         markov_engine = MarkovSignalEngine(passport.markov, passport.symbols)
         market_sentinel = MarketSentinel(passport.market_sentinel, passport.symbols)
         portfolio_risk_guard = PortfolioRiskGuard(passport.portfolio_risk, passport.start_balance_usd)
-        zone_resolver = ZoneRatioResolverFactory.create(passport.zone_ratio)
-        grid_builder = GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs)
+        grid_builder = GridBuilderFactory.create(
+            passport.grid, GridCapitalSizer(passport.sizing), specs, min_notional_safety_ratio
+        )
+        grid_rebuilder = GridRangeRebuilder(
+            passport.grid, specs, min_notional_safety_ratio, sim_cfg.qty_zero_epsilon
+        )
         grid_validator = GridValidator(specs, min_notional_safety_ratio)
         healer = GridTopologyHealer(
             spec_manager=specs,
@@ -183,7 +186,6 @@ class TickBacktestRunner:
             broker=broker,
             spec_manager=specs,
             runtime_store=store,
-            zone_resolver=zone_resolver,
             grid_builder=grid_builder,
             grid_validator=grid_validator,
             topology_healer=healer,
@@ -195,6 +197,7 @@ class TickBacktestRunner:
             clock_ms=broker.clock_ms,
             market_sentinel=market_sentinel,
             portfolio_risk_guard=portfolio_risk_guard,
+            grid_rebuilder=grid_rebuilder,
         )
         broker.set_stream_callbacks(fsm.on_position_update, fsm.on_order_trade_update)
         fsm.set_trading_enabled(True)
@@ -273,6 +276,11 @@ class TickBacktestRunner:
                     for slot in slots:
                         for c in bar_list:
                             slot.aggregator.record_closed_candle(c)
+                            atr = slot.markov_engine.update_atr_only(c.symbol, c)
+                            rebuilt = await slot.fsm.maybe_rebuild_grids(c.symbol, atr, c.close, ev_ts)
+                            if rebuilt > 0:
+                                await slot.broker.flush_pending_events()
+                                slot.refresh_triggers(symbols, symbols.index(c.symbol))
                         for sig in sigs_for_ts:
                             slot.signals_seen += 1
                             if await slot.fsm.handle_markov_signal(sig, slot.aggregator.get_recent_candles(sig.symbol)):
@@ -284,6 +292,12 @@ class TickBacktestRunner:
                         for c in bar_list:
                             slot.aggregator.record_closed_candle(c)
                             sig = slot.markov_engine.update_and_evaluate(c.symbol, c)
+                            rebuilt = await slot.fsm.maybe_rebuild_grids(
+                                c.symbol, slot.markov_engine.get_atr(c.symbol), c.close, ev_ts
+                            )
+                            if rebuilt > 0:
+                                await slot.broker.flush_pending_events()
+                                slot.refresh_triggers(symbols, symbols.index(c.symbol))
                             if sig is not None:
                                 slot.signals_seen += 1
                                 if await slot.fsm.handle_markov_signal(sig, slot.aggregator.get_recent_candles(sig.symbol)):
@@ -507,7 +521,9 @@ class TickBacktestRunner:
             for sl in slots:
                 for c in w_list:
                     sl.aggregator.record_closed_candle(c)
-                    if not use_precomp_signals:
+                    if use_precomp_signals:
+                        sl.markov_engine.update_atr_only(sym, c)
+                    else:
                         sl.markov_engine.update_and_evaluate(sym, c)
                 if w_list:
                     sl.broker.update_price(sym, w_list[-1].close)
