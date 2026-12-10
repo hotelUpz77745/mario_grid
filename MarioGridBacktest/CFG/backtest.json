@@ -86,6 +86,7 @@
         "markov_grid_arith_markov_strength.json",
         "markov_grid_arith_vpvr.json",
         "markov_grid_arith_vpvr_mario_r15.json",
+        "markov_grid_arith_vpvr_er25_hedge.json",
         "markov_grid_arith_hybrid.json",
         "markov_grid_fibo_custom.json"
     ],

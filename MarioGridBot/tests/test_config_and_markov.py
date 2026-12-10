@@ -36,6 +36,7 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
             "markov_grid_arith_hybrid.json",
             "markov_grid_fibo_custom.json",
             "markov_grid_arith_vpvr_mario_r15.json",
+            "markov_grid_arith_vpvr_er25_hedge.json",
         ]
         for fname in expected_passports:
             p = StrictConfigLoader.load_strategy_passport(STRATEGIES_DIR / fname, "test_slot", slot_cfg)
@@ -43,8 +44,17 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
             self.assertAlmostEqual(p.markov.min_edge_ratio, 0.15, places=8)
             self.assertAlmostEqual(p.grid.arithmetic_step_ratio, 0.012, places=8)
             self.assertEqual(p.sizing.mode, "risk_parity_grid")
-            self.assertTrue(p.market_sentinel.enabled)
             self.assertEqual(p.market_sentinel.benchmark_symbol, "BTCUSDT")
+            if fname == "markov_grid_arith_vpvr_er25_hedge.json":
+                self.assertTrue(p.hedge_mode)
+                self.assertFalse(p.market_sentinel.enabled)
+                self.assertIsNone(p.markov.target_atr_pct_ratio)
+                self.assertAlmostEqual(p.markov.min_efficiency_ratio or 0.0, 0.25, places=8)
+                self.assertTrue(p.portfolio_risk.enabled)
+                self.assertTrue(p.portfolio_risk.funding_guard_enabled)
+                self.assertIsNone(p.portfolio_risk.max_same_side_grids)
+            else:
+                self.assertTrue(p.market_sentinel.enabled)
             if fname == "markov_grid_arith_vpvr_mario_r15.json":
                 self.assertTrue(p.portfolio_risk.enabled)
                 self.assertEqual(p.portfolio_risk.max_same_side_grids, 5)
