@@ -23,7 +23,8 @@ MarioGridPaper/CFG/runtime/
 MarioGridPaper/CFG/paper_broker/
 MarioGridPaper/ANALYTICS/
 MarioGridBacktest/CACHE/
-MarioGridBacktest/DATA/
+MarioGridBacktest/DATA/*.npz
+MarioGridBacktest/DATA/*.zip
 MarioGridBacktest/REPORTS/
 .DS_Store
 Thumbs.db

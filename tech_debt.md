@@ -115,8 +115,13 @@ C:\Users\user\Desktop\My_Pro\HP_EliteBook_735_old\MY\sax_grid_bot
 - **ADR-009 (Бумажный бот `MarioGridPaper`):** Закрыт `[TD-PAPER-1]`. Реализован полноценный бумажный бот поверх общего ядра `MarioGridBot/CORE` + `STORAGE` + `ANALYTICS` + `TG`:
   - `MarioGridPaper/BROKER/paper_broker.py` + `MarioGridPaper/STORAGE/paper_broker_store.py` реализуют `ExchangeBrokerPort` и `IncomeCollectorPort` (виртуальный HEDGE-стакан на живых тиках, проскальзывание MARKET, maker/taker-комиссии, немедленно-исполнимые лимитки, атомарная персистенция для честного рестарта).
   - `MarioGridPaper/runtime.py` и `MarioGridPaper/CFG/app_paper.json` работают без биржевых API-ключей (публичный Binance WS `@trade` + `@kline_4h` + `exchangeInfo`/`klines`), с отдельной папкой аналитики/рантайма/логов и отдельным Telegram-токеном `TG_TOKEN_PAPER` (`PAPER HEDGE`). Покрыто 5 E2E-тестами в `MarioGridPaper/tests/test_paper_bot.py`.
-- **Техдолг на следующие этапы:**
-  - `[TD-BT-1]` Реализовать 1m-бэктестер в `MarioGridBacktest/` для прогона и сравнения всех 5 паспортов `MarioGridBot/CFG/strategies/*.json`.
+- **ADR-010 (Потиковый бэктестер `MarioGridBacktest` и прекомпиляция):** Закрыт `[TD-BT-1]`. Реализован потиковый бэктестер поверх общего ядра `MarioGridBot/CORE` (инъекция симулируемых часов `clock_ms`) и read-only сырых архивов `aggTrades` (`Cocand` + `HRON_3`, 0 копирования на диск):
+  - `DATA/trade_source.py` читает суточные `.zip` через Polars (8 потоков), 220д 1m-прогрев из `Mario` + `CHERRY_ROD` строго до `start_date`, 8h Funding и спецификации Binance.
+  - `ENGINE/precompiler.py` компилирует компактный кэш (`~808 КБ`) 4H OHLCV + Funding + каузальные сигналы `MarkovSignalEngine` с SHA-256 отпечатком и гарантией 0 look-ahead.
+  - `ENGINE/corridor_scanner.py` (Numba `@njit`) + `ENGINE/sim_broker.py` + `ENGINE/backtest_runner.py` прогоняют все 5 паспортов в Lockstep за один проход (`597,946,360` трейдов за `216с`, `$0.000000` паритет с RAW-режимом и паритет с `PaperGridBroker` доказаны в `MarioGridBacktest/tests/test_backtest_integrity.py`).
+  - Отчёты и сравнение с эталонами `Mario` сохраняются в `MarioGridBacktest/REPORTS/halfyear_tick_comparison.{md,json,png}`.
+- **Техдолг / R&D на следующие этапы:**
+  - `[RD-RISK-1]` Протестировать добавление портфельной брони (лимит `max_same_side <= 5`, `risk_per_trade_equity_pct = 1.5%`, `BTCUSDT` сентимент) для сжатия `MaxDD` лидера `markov_grid_arith_vpvr` с `39.9%` до `~20%` (уровень `Mario`) при сохранении высокой доходности сетки.
 
 
 

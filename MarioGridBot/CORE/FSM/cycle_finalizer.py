@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.models import (
@@ -38,6 +38,7 @@ class CycleFinalizer:
         spec_manager: Optional[SpecManager] = None,
         liquidation_max_attempts: int = 3,
         liquidation_retry_delay_sec: float = 0.35,
+        clock_ms: Optional[Callable[[], int]] = None,
     ):
         self.slot_id = str(slot_id)
         self.broker = broker
@@ -49,6 +50,7 @@ class CycleFinalizer:
         self.default_zone_mode = str(default_zone_mode)
         self.liquidation_max_attempts = max(1, int(liquidation_max_attempts))
         self.liquidation_retry_delay_sec = max(0.0, float(liquidation_retry_delay_sec))
+        self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self.logger = UnifiedLogger(f"CycleFinalizer[{self.slot_id}]")
 
     def _round_qty(self, symbol: str, qty: float) -> float:
@@ -204,7 +206,7 @@ class CycleFinalizer:
     ) -> CycleRecord:
         sym = state.symbol
         side = state.side
-        now_ms = int(time.time() * 1000)
+        now_ms = self._clock_ms()
         opened_ms = state.opened_ts_ms if state.opened_ts_ms is not None else now_ms
         cycle_id = state.cycle_id or f"{sym}_{side}_{opened_ms}"
         entry_px = state.entry_price if state.entry_price is not None else exit_price

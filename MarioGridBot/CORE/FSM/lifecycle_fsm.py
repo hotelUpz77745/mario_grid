@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.config_loader import StrategyPassport
@@ -68,6 +68,7 @@ class PositionLifecycleFSM:
         income_collector: Optional[IncomeCollectorPort] = None,
         on_event: Optional[DomainEventSink] = None,
         liquidation_retry_delay_sec: float = 0.35,
+        clock_ms: Optional[Callable[[], int]] = None,
     ):
         self.passport = passport
         self.broker = broker
@@ -77,7 +78,8 @@ class PositionLifecycleFSM:
         self.grid_builder = grid_builder
         self.grid_validator = grid_validator
         self.healer = topology_healer
-        self.executor = GridOrderExecutor(broker)
+        self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+        self.executor = GridOrderExecutor(broker, clock_ms=self._clock_ms)
         self.analytics = analytics
         self.qty_zero_epsilon = float(qty_zero_epsilon)
         self.taker_fee_rate = float(taker_fee_rate)
@@ -105,6 +107,7 @@ class PositionLifecycleFSM:
             default_zone_mode=passport.zone_ratio.mode,
             spec_manager=spec_manager,
             liquidation_retry_delay_sec=liquidation_retry_delay_sec,
+            clock_ms=self._clock_ms,
         )
 
     def _lock(self, symbol: str) -> asyncio.Lock:
@@ -155,7 +158,7 @@ class PositionLifecycleFSM:
 
     def _persist(self, symbol: str) -> None:
         sym = symbol.upper().strip()
-        now_ms = int(time.time() * 1000)
+        now_ms = self._clock_ms()
         for st in self.states[sym].values():
             st.last_updated_ts_ms = now_ms
         self.runtime_store.save_symbol_states(self.passport.slot_id, sym, self.states[sym])
@@ -280,7 +283,7 @@ class PositionLifecycleFSM:
                 self.logger.warning(f"[{sym}][{side}] Grid validation rejected: {'; '.join(val_res.errors)}")
                 return False
 
-            now_ms = int(time.time() * 1000)
+            now_ms = self._clock_ms()
             state.lifecycle = PositionLifecycleState.PENDING_ENTRY
             state.pending_entry = True
             state.cycle_id = f"{sym}_{side}_{now_ms}"
@@ -291,7 +294,7 @@ class PositionLifecycleFSM:
             res = await self.broker.make_order(sym, bp.initial_entry_qty, entry_order_side, side, order_type="MARKET")
             if not res.success or not isinstance(res.data, dict):
                 self.logger.error(f"[{sym}][{side}] Initial MARKET entry failed: {res.error_msg}")
-                state.reset_to_default(now_ts_ms=int(time.time() * 1000))
+                state.reset_to_default(now_ts_ms=self._clock_ms())
                 self._persist(sym)
                 return False
 
@@ -529,7 +532,7 @@ class PositionLifecycleFSM:
                 if live_qty > eps:
                     cleaned_ok, liq_q = await self.finalizer.execute_destructive_orphan_cleanup(sym, side, live_qty)
                     if cleaned_ok:
-                        state.reset_to_default(now_ts_ms=int(time.time() * 1000))
+                        state.reset_to_default(now_ts_ms=self._clock_ms())
                         self._persist(sym)
                         self._emit_event(OrphanCleanedEvent(self.passport.slot_id, sym, side, liq_q))
                         res["orphans_cleaned"] = 1
@@ -539,7 +542,7 @@ class PositionLifecycleFSM:
                     await self.broker.cancel_limit_orders(sym, ids)
                     res["healed_canceled"] = len(ids)
                 if state.lifecycle == PositionLifecycleState.PENDING_ENTRY:
-                    state.reset_to_default(now_ts_ms=int(time.time() * 1000))
+                    state.reset_to_default(now_ts_ms=self._clock_ms())
                     self._persist(sym)
                 return res
 
@@ -554,7 +557,7 @@ class PositionLifecycleFSM:
             if not state.has_saved_grid():
                 cleaned_ok, liq_q = await self.finalizer.execute_destructive_orphan_cleanup(sym, side, live_qty)
                 if cleaned_ok:
-                    state.reset_to_default(now_ts_ms=int(time.time() * 1000))
+                    state.reset_to_default(now_ts_ms=self._clock_ms())
                     self._persist(sym)
                     self._emit_event(OrphanCleanedEvent(self.passport.slot_id, sym, side, liq_q))
                     res["orphans_cleaned"] = 1

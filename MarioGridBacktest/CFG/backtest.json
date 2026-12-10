@@ -1,0 +1,107 @@
+{
+    "_file": "MarioGridBacktest/CFG/backtest.json",
+    "_role": "Единая конфигурация потикового бэктеста MarioGridBacktest на сырых aggTrades (read-only Cocand + HRON_3, сравнение с Mario)",
+    "period": {
+        "start_date": "2026-06-08",
+        "end_date": "2026-12-08",
+        "_desc_period": "Полные 6 месяцев (184 дня) со 100% покрытием всех 14 монет в архивах aggTrades Cocand + HRON_3",
+        "warmup_days": 220,
+        "_desc_warmup_days": "Прогрев Маркова 4H-свечами строго до start_date (220 дней из read-only кэша Mario + CHERRY_ROD, 0 look-ahead)"
+    },
+    "data_sources": {
+        "trades_dirs": [
+            "C:/Users/user/Desktop/My_Pro/HP_EliteBook_735_old/MY/Cocand/BACKTEST/DATA/trades",
+            "C:/Users/user/Desktop/My_Pro/HP_EliteBook_735_old/MY/HRON_3/cron3TradeBacktest/DATA/trades"
+        ],
+        "_desc_trades_dirs": "Внешние read-only директории суточных архивов Binance Vision aggTrades (без копирования на диск)",
+        "warmup_1m_dirs": [
+            "C:/Users/user/Desktop/My_Pro/HP_EliteBook_735_old/MY/Mario/MarioBacktest/DATA/cache_1m",
+            "C:/Users/user/Desktop/My_Pro/HP_EliteBook_735_old/MY/CHERRY_ROD/CherryRodBacktest/DATA/cache_1m"
+        ],
+        "_desc_warmup_1m_dirs": "Внешние read-only директории 1m .npz-архивов для 220-дневного прогрева до start_date",
+        "funding_dir": "C:/Users/user/Desktop/My_Pro/HP_EliteBook_735_old/MY/Mario/MarioBacktest/DATA/cache_funding",
+        "_desc_funding_dir": "Read-only исторический 8h Funding Rate Binance Futures по всем 14 монетам",
+        "specs_file": "C:/Users/user/Desktop/My_Pro/HP_EliteBook_735_old/MY/Mario/MarioBot/CACHE/specifications.json",
+        "_desc_specs_file": "Read-only спецификации инструментов Binance Futures (tickSize, stepSize, minQty, minNotional)",
+        "mario_reports_dir": "C:/Users/user/Desktop/My_Pro/HP_EliteBook_735_old/MY/Mario/MarioBacktest/REPORTS",
+        "_desc_mario_reports_dir": "Эталонные JSON-отчёты простого Mario для прямого сравнения за полугодовой период"
+    },
+    "paths": {
+        "strategies_dir": "../MarioGridBot/CFG/strategies",
+        "cache_dir": "CACHE",
+        "reports_dir": "REPORTS"
+    },
+    "execution": {
+        "start_balance_usd": 1000.0,
+        "_desc_start_balance_usd": "Стартовый депозит в USDT (1000.0 — точный паритет со стандартным отчётом Mario)",
+        "max_open_grids": 10,
+        "_desc_max_open_grids": "Максимум одновременно открытых сеток (сторон)",
+        "market_slippage_pct": 0.01,
+        "_desc_market_slippage_pct": "Проскальзывание MARKET-ордеров на сторону в % от 100 (0.01 = 0.01% = 1 bps, паритет с Mario и Cocand)",
+        "maker_fee_pct": 0.02,
+        "_desc_maker_fee_pct": "Комиссия пассивных LIMIT-ордеров сетки в % от 100 (0.02 = 0.02%)",
+        "taker_fee_pct": 0.05,
+        "_desc_taker_fee_pct": "Комиссия MARKET и немедленно-исполненных LIMIT-ордеров в % от 100 (0.05 = 0.05%)",
+        "min_notional_safety_pct": 5.0,
+        "_desc_min_notional_safety_pct": "Запас поверх биржевого minNotional в % от 100 (5.0 = +5%)",
+        "qty_zero_epsilon": 1e-8,
+        "_desc_qty_zero_epsilon": "Порог обнуления количества контрактов",
+        "fill_on_touch": true,
+        "_desc_fill_on_touch": "true = лимитка исполняется при касании цены (<= BUY, >= SELL)",
+        "include_funding": true,
+        "_desc_include_funding": "true = начислять реальный исторический 8h Funding Rate на открытые позиции сетки",
+        "io_workers": 8,
+        "_desc_io_workers": "Количество потоков параллельного чтения суточных zip-архивов через Polars"
+    },
+    "sizing": {
+        "mode": "risk_parity_grid",
+        "_desc_mode": "Режим бюджета на 1 сетку: 'fixed' | 'reinvest' | 'risk_parity_grid'",
+        "fixed": {
+            "notional_usd": 300.0,
+            "_desc_notional_usd": "Фиксированный общий бюджет одной сетки в USDT",
+            "apply_signal_multipliers": true,
+            "_desc_apply_signal_multipliers": "Масштабировать на confidence_multiplier Маркова"
+        },
+        "reinvest": {
+            "notional_equity_pct": 25.0,
+            "_desc_notional_equity_pct": "Общий бюджет 1 сетки в % от текущего equity (25.0 = 25%)",
+            "apply_signal_multipliers": true,
+            "_desc_apply_signal_multipliers": "Масштабировать на confidence_multiplier Маркова"
+        },
+        "risk_parity_grid": {
+            "risk_per_trade_usd": 25.0,
+            "_desc_risk_per_trade_usd": "Допустимый риск до SL сетки в USDT (при risk_per_trade_equity_pct = null)",
+            "risk_per_trade_equity_pct": 2.5,
+            "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от equity (2.5 = 2.5% от equity до SL сетки; сопоставимо с реинвестом Mario)",
+            "min_notional_usd": 150.0,
+            "_desc_min_notional_usd": "Нижний защитный порог бюджета сетки в USDT (для прохождения minNotional на ETH/BNB/BCH)",
+            "max_notional_usd": 1200.0,
+            "_desc_max_notional_usd": "Верхний потолок бюджета одной сетки в USDT",
+            "apply_signal_multipliers": true,
+            "_desc_apply_signal_multipliers": "Масштабировать на confidence_multiplier Маркова"
+        }
+    },
+    "passports": [
+        "markov_grid_arith_static.json",
+        "markov_grid_arith_markov_strength.json",
+        "markov_grid_arith_vpvr.json",
+        "markov_grid_arith_hybrid.json",
+        "markov_grid_fibo_custom.json"
+    ],
+    "symbols": [
+        "ADAUSDT",
+        "SOLUSDT",
+        "AVAXUSDT",
+        "DOGEUSDT",
+        "1000SHIBUSDT",
+        "HBARUSDT",
+        "SUIUSDT",
+        "UNIUSDT",
+        "XRPUSDT",
+        "BCHUSDT",
+        "BNBUSDT",
+        "ETHUSDT",
+        "LINKUSDT",
+        "XLMUSDT"
+    ]
+}

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.GRID.topology_healer import PlannedLimitOrder, TopologyRepairPlan
@@ -20,8 +20,9 @@ class GridOrderExecutor:
     - синхронизирует поля order_id, role, order_side, status в GridLevelState.
     """
 
-    def __init__(self, broker: ExchangeBrokerPort):
+    def __init__(self, broker: ExchangeBrokerPort, clock_ms: Optional[Callable[[], int]] = None):
         self.broker = broker
+        self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self.logger = UnifiedLogger("GridOrderExecutor")
 
     @staticmethod
@@ -31,7 +32,7 @@ class GridOrderExecutor:
         return f"MG_{sym_clean}_{s_tag}_{level_index}_{seq_ts_ms % 10_000_000}"[:36]
 
     async def place_initial_grid(self, state: GridPositionState) -> int:
-        now_ms = int(time.time() * 1000)
+        now_ms = self._clock_ms()
         specs: List[Dict[str, Any]] = []
         level_indices: List[int] = []
 
@@ -108,7 +109,7 @@ class GridOrderExecutor:
 
         placed = 0
         if plan.orders_to_place:
-            now_ms = int(time.time() * 1000)
+            now_ms = self._clock_ms()
             specs: List[Dict[str, Any]] = []
             planned_list: List[PlannedLimitOrder] = list(plan.orders_to_place)
             for seq, p_ord in enumerate(planned_list):
