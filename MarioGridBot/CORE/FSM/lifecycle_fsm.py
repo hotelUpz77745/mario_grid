@@ -67,6 +67,7 @@ class PositionLifecycleFSM:
         taker_fee_rate: float,
         income_collector: Optional[IncomeCollectorPort] = None,
         on_event: Optional[DomainEventSink] = None,
+        liquidation_retry_delay_sec: float = 0.35,
     ):
         self.passport = passport
         self.broker = broker
@@ -93,6 +94,7 @@ class PositionLifecycleFSM:
         self.last_prices: Dict[str, float] = {}
         self._symbol_locks: Dict[str, asyncio.Lock] = {s: asyncio.Lock() for s in passport.symbols}
         self._finalized_cycle_ids: set[str] = set()
+        self._last_pos_event_ms: Dict[tuple[str, SideType], int] = {}
         self.finalizer = CycleFinalizer(
             slot_id=passport.slot_id,
             broker=broker,
@@ -101,6 +103,8 @@ class PositionLifecycleFSM:
             taker_fee_rate=taker_fee_rate,
             default_grid_mode=passport.grid.mode,
             default_zone_mode=passport.zone_ratio.mode,
+            spec_manager=spec_manager,
+            liquidation_retry_delay_sec=liquidation_retry_delay_sec,
         )
 
     def _lock(self, symbol: str) -> asyncio.Lock:
@@ -196,6 +200,47 @@ class PositionLifecycleFSM:
         )
         if recorded:
             self._emit_event(GridClosedEvent(slot_id=self.passport.slot_id, record=record, equity_after_usd=eq_after))
+
+    def _finalize_or_keep_active_locked(self, state: GridPositionState, rec: Optional[CycleRecord]) -> bool:
+        """Финализирует цикл при подтверждённом закрытии; при провале ликвидации сохраняет ACTIVE для повтора."""
+        if rec is None:
+            state.lifecycle = PositionLifecycleState.ACTIVE
+            state.is_closing = False
+            self._persist(state.symbol)
+            return False
+        self._commit_finalized_record_locked(state, rec)
+        return True
+
+    def _sync_qty_from_positions_or_delta(
+        self,
+        state: GridPositionState,
+        is_open_fill: bool,
+        exec_qty: float,
+        event_time_ms: int,
+        positions: Optional[List[Dict[str, Any]]],
+    ) -> None:
+        """Авторитетно синхронизирует position_qty без двойного учёта при гонке ACCOUNT_UPDATE и ORDER_TRADE_UPDATE."""
+        sym, side = state.symbol, state.side
+        if positions is not None:
+            live_qty = 0.0
+            for p in positions:
+                if str(p.get("symbol", "")).upper() == sym and str(p.get("positionSide", "")).upper() == side:
+                    live_qty = abs(float(p.get("positionAmt", 0.0) or 0.0))
+                    ep = float(p.get("entryPrice", 0.0) or 0.0)
+                    if ep > 0.0:
+                        state.avg_entry_price = ep
+                    break
+            state.position_qty = live_qty
+            return
+
+        last_pos_ms = self._last_pos_event_ms.get((sym, side), 0)
+        if last_pos_ms > 0 and abs(int(event_time_ms) - last_pos_ms) <= 2000:
+            return
+        state.position_qty = (
+            self.spec_manager.round_qty(sym, state.position_qty + exec_qty)
+            if is_open_fill
+            else max(0.0, state.position_qty - exec_qty)
+        )
 
     async def handle_markov_signal(self, signal: MarkovSignalEvent, recent_candles: Sequence[Candle]) -> bool:
         if not self.trading_enabled:
@@ -360,22 +405,23 @@ class PositionLifecycleFSM:
             is_open_fill = (side == "LONG" and event.order_side == "BUY") or (
                 side == "SHORT" and event.order_side == "SELL"
             )
-            state.position_qty = (
-                self.spec_manager.round_qty(sym, state.position_qty + exec_qty)
-                if is_open_fill
-                else max(0.0, state.position_qty - exec_qty)
-            )
-            self._persist(sym)
-
             if level.index == state.final_unload_edge_index():
                 state.lifecycle = PositionLifecycleState.CLOSING
                 state.is_closing = True
                 self._persist(sym)
                 rec = await self.finalizer.execute_edge_completion(state, exit_price=fill_px)
-                self._commit_finalized_record_locked(state, rec)
+                self._finalize_or_keep_active_locked(state, rec)
                 return
 
             open_orders = await self.broker.fetch_open_orders(sym)
+            positions = await self.broker.fetch_positions(sym)
+            self._sync_qty_from_positions_or_delta(state, is_open_fill, exec_qty, event.event_time_ms, positions)
+            self._persist(sym)
+
+            if open_orders is None:
+                self.logger.warning(f"[{sym}][{side}] fetch_open_orders failed on fill L{level.index} -> repair deferred")
+                return
+
             cur_px = self.last_prices.get(sym, fill_px)
             plan = self.healer.plan_repair(state, open_orders, cur_px, state.position_qty, filled_level_index=level.index)
             if plan.sl_breached:
@@ -383,14 +429,14 @@ class PositionLifecycleFSM:
                 state.is_closing = True
                 self._persist(sym)
                 rec = await self.finalizer.execute_liquidation(state, cur_px, "STOP_LOSS", f"SL breached @ {cur_px:.6g}")
-                self._commit_finalized_record_locked(state, rec)
+                self._finalize_or_keep_active_locked(state, rec)
                 return
             if plan.edge_reached:
                 state.lifecycle = PositionLifecycleState.CLOSING
                 state.is_closing = True
                 self._persist(sym)
                 rec = await self.finalizer.execute_edge_completion(state, exit_price=cur_px)
-                self._commit_finalized_record_locked(state, rec)
+                self._finalize_or_keep_active_locked(state, rec)
                 return
 
             await self.executor.apply_repair_plan(state, plan)
@@ -401,6 +447,7 @@ class PositionLifecycleFSM:
         if sym not in self.states:
             return
         async with self._lock(sym):
+            self._last_pos_event_ms[(sym, side)] = int(event.event_time_ms)
             state = self.states[sym][side]
             if state.lifecycle in (PositionLifecycleState.IDLE, PositionLifecycleState.PENDING_ENTRY):
                 return
@@ -409,12 +456,31 @@ class PositionLifecycleFSM:
             if event.entry_price > 0.0:
                 state.avg_entry_price = float(event.entry_price)
             if state.lifecycle == PositionLifecycleState.ACTIVE and abs_qty <= self.qty_zero_epsilon:
-                reason: ExitReasonType = (
-                    "EDGE_TP" if state.cur_grid_index == state.final_unload_edge_index() else "EXTERNAL_CLOSE"
-                )
+                edge_idx = state.final_unload_edge_index()
+                reason: ExitReasonType = "EXTERNAL_CLOSE"
+                detail = "Position zero on ACCOUNT_UPDATE"
+                if edge_idx is not None and state.cur_grid_index == edge_idx:
+                    reason = "EDGE_TP"
+                    detail = f"Final unload edge L{edge_idx} completed (ACCOUNT_UPDATE)"
+                elif edge_idx is not None:
+                    edge_lvl = state.levels[edge_idx]
+                    open_orders = await self.broker.fetch_open_orders(sym)
+                    edge_order_gone = (
+                        open_orders is not None
+                        and edge_lvl.order_id is not None
+                        and all(int(o.get("orderId", -1)) != edge_lvl.order_id for o in open_orders)
+                    )
+                    if edge_order_gone:
+                        reason = "EDGE_TP"
+                        state.cur_grid_index = edge_idx
+                        edge_lvl.status = "FILLED"
+                        edge_lvl.order_id = None
+                        state.grid_fills_count += 1
+                        detail = f"Final unload edge L{edge_idx} completed (ACCOUNT_UPDATE arrived first)"
+
                 exit_px = self.last_prices.get(sym, state.avg_entry_price or state.entry_price or 0.0)
                 await self.broker.cancel_orders_for_side(sym, side)
-                rec = await self.finalizer.build_cycle_record(state, exit_px, reason, "Position zero on ACCOUNT_UPDATE")
+                rec = await self.finalizer.build_cycle_record(state, exit_px, reason, detail)
                 self._commit_finalized_record_locked(state, rec)
                 return
             self._persist(sym)
@@ -439,8 +505,8 @@ class PositionLifecycleFSM:
                             rec = await self.finalizer.execute_liquidation(
                                 st, px, "STOP_LOSS", f"tick={px:.6g} breached SL={st.stop_loss_price:.6g}"
                             )
-                            self._commit_finalized_record_locked(st, rec)
-                            triggered += 1
+                            if self._finalize_or_keep_active_locked(st, rec):
+                                triggered += 1
         return triggered
 
     async def reconcile_side_from_exchange(
@@ -461,11 +527,12 @@ class PositionLifecycleFSM:
 
             if state.lifecycle in (PositionLifecycleState.IDLE, PositionLifecycleState.PENDING_ENTRY):
                 if live_qty > eps:
-                    liq_q = await self.finalizer.execute_destructive_orphan_cleanup(sym, side, live_qty)
-                    state.reset_to_default(now_ts_ms=int(time.time() * 1000))
-                    self._persist(sym)
-                    self._emit_event(OrphanCleanedEvent(self.passport.slot_id, sym, side, liq_q))
-                    res["orphans_cleaned"] = 1
+                    cleaned_ok, liq_q = await self.finalizer.execute_destructive_orphan_cleanup(sym, side, live_qty)
+                    if cleaned_ok:
+                        state.reset_to_default(now_ts_ms=int(time.time() * 1000))
+                        self._persist(sym)
+                        self._emit_event(OrphanCleanedEvent(self.passport.slot_id, sym, side, liq_q))
+                        res["orphans_cleaned"] = 1
                     return res
                 if side_orders:
                     ids = [int(o["orderId"]) for o in side_orders]
@@ -485,11 +552,12 @@ class PositionLifecycleFSM:
                 return res
 
             if not state.has_saved_grid():
-                liq_q = await self.finalizer.execute_destructive_orphan_cleanup(sym, side, live_qty)
-                state.reset_to_default(now_ts_ms=int(time.time() * 1000))
-                self._persist(sym)
-                self._emit_event(OrphanCleanedEvent(self.passport.slot_id, sym, side, liq_q))
-                res["orphans_cleaned"] = 1
+                cleaned_ok, liq_q = await self.finalizer.execute_destructive_orphan_cleanup(sym, side, live_qty)
+                if cleaned_ok:
+                    state.reset_to_default(now_ts_ms=int(time.time() * 1000))
+                    self._persist(sym)
+                    self._emit_event(OrphanCleanedEvent(self.passport.slot_id, sym, side, liq_q))
+                    res["orphans_cleaned"] = 1
                 return res
 
             state.lifecycle = PositionLifecycleState.ACTIVE
@@ -505,16 +573,16 @@ class PositionLifecycleFSM:
                 state.is_closing = True
                 self._persist(sym)
                 rec = await self.finalizer.execute_liquidation(state, cur_px, "STOP_LOSS", f"SL on reconcile @ {cur_px:.6g}")
-                self._commit_finalized_record_locked(state, rec)
-                res["sl"] = 1
+                if self._finalize_or_keep_active_locked(state, rec):
+                    res["sl"] = 1
                 return res
             if plan.edge_reached:
                 state.lifecycle = PositionLifecycleState.CLOSING
                 state.is_closing = True
                 self._persist(sym)
                 rec = await self.finalizer.execute_edge_completion(state, exit_price=cur_px)
-                self._commit_finalized_record_locked(state, rec)
-                res["edge"] = 1
+                if self._finalize_or_keep_active_locked(state, rec):
+                    res["edge"] = 1
                 return res
 
             applied = await self.executor.apply_repair_plan(state, plan)

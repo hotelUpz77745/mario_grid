@@ -54,10 +54,22 @@ class OrderValidator:
         res.error_msg = f"ORDER_STATUS={status}"
         return res
 
-    def validate_batch_create(self, res: APIResponse) -> List[APIResponse]:
-        """Разбирает ответ POST /fapi/v1/batchOrders в список индивидуальных APIResponse по каждому ордеру."""
+    def validate_batch_create(
+        self, res: APIResponse, expected_count: Optional[int] = None
+    ) -> List[APIResponse]:
+        """Разбирает ответ POST /fapi/v1/batchOrders строго с сохранением числа элементов чанка."""
+        exp_n = max(1, int(expected_count)) if expected_count is not None else 1
         if not res.success or not isinstance(res.data, list):
-            return [res]
+            return [
+                APIResponse(
+                    success=False,
+                    data=res.data,
+                    error_code=res.error_code,
+                    error_msg=res.error_msg,
+                    meta=dict(res.meta),
+                )
+                for _ in range(exp_n)
+            ]
 
         results: List[APIResponse] = []
         for item in res.data:
@@ -71,6 +83,10 @@ class OrderValidator:
                 results.append(APIResponse(success=False, data=item, error_code=code, error_msg=str(msg)))
             else:
                 results.append(APIResponse(success=False, data=item, error_msg="INVALID_BATCH_ITEM"))
+
+        if expected_count is not None:
+            while len(results) < expected_count:
+                results.append(APIResponse(success=False, error_msg="MISSING_BATCH_ITEM"))
         return results
 
     def validate_order_cancel(self, res: APIResponse) -> APIResponse:

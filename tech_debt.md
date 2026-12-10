@@ -105,6 +105,13 @@ C:\Users\user\Desktop\My_Pro\HP_EliteBook_735_old\MY\sax_grid_bot
   - **Интерфейсы (`API/` + `TG/`):** `API/` зависит только от `CORE.{events,models,config_loader}`; `TG/` работает как Dumb View строго через `RuntimeControlPort` / `BackupExportPort`, а HTML-рендеринг событий вынесен в `TG/alert_formatter.py`.
   - **Composition Root (`MarioGridBot/runtime.py`):** Сборка всех слоёв и подписка TG-алертов на `DomainEventSink` вынесены из `CORE/` на верхний уровень.
   - **AST-страж границ (`tests/test_architecture_boundaries.py`):** Автоматический тест гарантирует `0` нарушений графа импортов, `0` HTML и дисковых записей в `CORE/`, `0` прямых записей в `ANALYTICS/`, наличие `# Path:`/`# Role:`, лимит `<= 600` строк и отсутствие `.get(` в `config_loader.py`.
+- **ADR-008 (Продакшен-харднинг боевого контура):**
+  - `fetch_open_orders()` возвращает `Optional[List[...]]` (`None` при сбое REST/сети); `ExchangeReconciler` и `PositionLifecycleFSM` откладывают ремонт при `None` вместо дублирования сетки.
+  - `CycleFinalizer` выполняет до 3 попыток `MARKET`-ликвидации с округлением `stepSize` и возвращает `None` при провале — `LifecycleFSM` сохраняет статус `ACTIVE` для немедленного повтора и никогда не обнуляет незакрытую позицию в `IDLE`.
+  - `OrderValidator.validate_batch_create(..., expected_count=...)` гарантирует сохранение длины чанка при сбое HTTP/таймауте без сдвига `orderId` между уровнями сетки.
+  - Устранена гонка `ACCOUNT_UPDATE ↔ ORDER_TRADE_UPDATE`: `position_qty` синхронизируется авторитетно без двойного учёта, а ранний `ACCOUNT_UPDATE (pa=0)` на крайнем разгрузочном уровне корректно классифицируется как `EDGE_TP` (проверкой исчезновения `edge_lvl.order_id` из открытых ордеров).
+  - Live 4H-свечи переведены на официальный биржевой `<sym>@kline_<tf>` (точные OHLCV с реальным объёмом для VPVR/Маркова + REST-догонялка при реконнекте WS); `BinanceUserDataStream` переведён на нативный `ws.receive(timeout=5.0)`.
+  - `IncomeCollector` режет длинные циклы (> 7 дней) на чанки `<= 6` дней с дедупликацией сделок/фандинга и паузой `settle_delay_sec` под индексацию свежей `MARKET`-сделки. Все 7 кейсов покрыты регрессионными тестами в `tests/test_prod_hardening.py`.
 - **Техдолг на следующие этапы:**
   - `[TD-PAPER-1]` Реализовать `PaperGridBroker` в `MarioGridPaper/` поверх общего ядра `MarioGridBot/CORE/`.
   - `[TD-BT-1]` Реализовать 1m-бэктестер в `MarioGridBacktest/` для прогона и сравнения всех 5 паспортов `MarioGridBot/CFG/strategies/*.json`.

@@ -53,16 +53,28 @@ class CandleAggregator:
         self._buckets: Dict[str, _ActiveBucket] = {}
         self._history: Dict[str, Deque[Candle]] = {}
 
-    def record_closed_candle(self, candle: Candle) -> None:
+    def record_closed_candle(self, candle: Candle) -> bool:
+        """Сохраняет закрытую свечу в буфер; возвращает True только для нового (не дублирующегося) бара."""
         sym = candle.symbol.upper().strip()
         buf = self._history.get(sym)
         if buf is None:
             buf = deque(maxlen=self.history_maxlen)
             self._history[sym] = buf
-        if buf and buf[-1].open_ts_ms == candle.open_ts_ms:
-            buf[-1] = candle
-        else:
-            buf.append(candle)
+        if buf:
+            last_open = buf[-1].open_ts_ms
+            if candle.open_ts_ms < last_open:
+                return False
+            if candle.open_ts_ms == last_open:
+                buf[-1] = candle
+                return False
+        buf.append(candle)
+        return True
+
+    def get_last_close_ts_ms(self, symbol: str) -> Optional[int]:
+        buf = self._history.get(symbol.upper().strip())
+        if not buf:
+            return None
+        return int(buf[-1].close_ts_ms)
 
     def get_recent_candles(self, symbol: str, limit: Optional[int] = None) -> List[Candle]:
         buf = self._history.get(symbol.upper().strip())

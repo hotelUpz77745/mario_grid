@@ -38,6 +38,9 @@ class ExchangeReconciler:
                 self.logger.warning("Reconcile skipped: fetch_positions returned None")
                 return stats
             open_orders = await self.fsm.broker.fetch_open_orders()
+            if open_orders is None:
+                self.logger.warning("Reconcile skipped: fetch_open_orders returned None")
+                return stats
 
             pos_map: Dict[Tuple[str, str], Tuple[float, float]] = {}
             for p in positions:

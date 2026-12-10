@@ -308,7 +308,7 @@ class BinanceFuturesAsyncClient:
 
             params = {"batchOrders": json.dumps(payload_list, separators=(",", ":"))}
             res = await self._request("POST", self._batch_orders_url, params=params, signed=True)
-            all_results.extend(self.validator.validate_batch_create(res))
+            all_results.extend(self.validator.validate_batch_create(res, expected_count=len(chunk)))
         return all_results
 
     async def cancel_limit_orders(self, symbol: str, order_id_list: Sequence[int]) -> APIResponse:
@@ -328,6 +328,8 @@ class BinanceFuturesAsyncClient:
     async def cancel_orders_for_side(self, symbol: str, position_side: SideType) -> APIResponse:
         """Отменяет все открытые ордера строго для указанной стороны (безопасно для hedge_mode=true)."""
         open_orders = await self.fetch_open_orders(symbol)
+        if open_orders is None:
+            return APIResponse(success=False, error_msg=f"FETCH_OPEN_ORDERS_FAILED({symbol})")
         ids = [
             int(o["orderId"])
             for o in open_orders
@@ -349,7 +351,7 @@ class BinanceFuturesAsyncClient:
             return [p for p in positions if str(p.get("symbol", "")).upper() == sym_u]
         return positions
 
-    async def fetch_open_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def fetch_open_orders(self, symbol: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
         params: Dict[str, Any] = {}
         if symbol:
             params["symbol"] = symbol.upper().strip()
@@ -357,7 +359,7 @@ class BinanceFuturesAsyncClient:
         if res.success and isinstance(res.data, list):
             return res.data
         self.logger.warning(f"fetch_open_orders({symbol or 'ALL'}) failed: {res.error_msg}")
-        return []
+        return None
 
     async def fetch_user_trades(
         self,

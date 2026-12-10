@@ -1,10 +1,11 @@
 # Path: MarioGridBot/CORE/FSM/cycle_finalizer.py
-# Role: Независимый SRP-компонент закрытия, ликвидации (SL/край/деструкция) и сборки CycleRecord (0 ссылок на FSM и HTML)
+# Role: Независимый SRP-компонент закрытия, retry-ликвидации (SL/край/деструкция) и сборки CycleRecord (0 ссылок на FSM и HTML)
 
 from __future__ import annotations
 
+import asyncio
 import time
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.models import (
@@ -15,13 +16,14 @@ from MarioGridBot.CORE.models import (
     SideType,
 )
 from MarioGridBot.CORE.ports import ExchangeBrokerPort, IncomeCollectorPort
+from MarioGridBot.CORE.spec_manager import SpecManager
 
 
 class CycleFinalizer:
     """
-    Выполняет биржевые операции закрытия стороны и формирует итоговый CycleRecord:
-    - однонаправленная зависимость: зависит только от ExchangeBrokerPort и IncomeCollectorPort;
-    - не знает про Telegram/HTML, не хранит ссылку на PositionLifecycleFSM.
+    Выполняет биржевые операции закрытия стороны с retry-защитой и формирует итоговый CycleRecord:
+    - однонаправленная зависимость: зависит только от ExchangeBrokerPort, SpecManager и IncomeCollectorPort;
+    - при провале MARKET-ликвидации возвращает None, не позволяя FSM сбросить незакрытую позицию в IDLE.
     """
 
     def __init__(
@@ -33,15 +35,27 @@ class CycleFinalizer:
         taker_fee_rate: float,
         default_grid_mode: str,
         default_zone_mode: str,
+        spec_manager: Optional[SpecManager] = None,
+        liquidation_max_attempts: int = 3,
+        liquidation_retry_delay_sec: float = 0.35,
     ):
         self.slot_id = str(slot_id)
         self.broker = broker
         self.income_collector = income_collector
+        self.spec_manager = spec_manager
         self.qty_zero_epsilon = float(qty_zero_epsilon)
         self.taker_fee_rate = float(taker_fee_rate)
         self.default_grid_mode = str(default_grid_mode)
         self.default_zone_mode = str(default_zone_mode)
+        self.liquidation_max_attempts = max(1, int(liquidation_max_attempts))
+        self.liquidation_retry_delay_sec = max(0.0, float(liquidation_retry_delay_sec))
         self.logger = UnifiedLogger(f"CycleFinalizer[{self.slot_id}]")
+
+    def _round_qty(self, symbol: str, qty: float) -> float:
+        q = abs(float(qty))
+        if self.spec_manager is not None:
+            return self.spec_manager.round_qty(symbol, q)
+        return q
 
     async def _fetch_live_side_qty(self, symbol: str, side: SideType, fallback_qty: float) -> float:
         positions = await self.broker.fetch_positions(symbol)
@@ -52,8 +66,71 @@ class CycleFinalizer:
                 return abs(float(p.get("positionAmt", 0.0) or 0.0))
         return 0.0
 
-    async def execute_edge_completion(self, state: GridPositionState, exit_price: float) -> CycleRecord:
-        """Отменяет лимитки стороны, ликвидирует любой остаток на краю разгрузки по MARKET и собирает CycleRecord."""
+    async def _liquidate_side_with_retry(
+        self,
+        symbol: str,
+        side: SideType,
+        fallback_qty: float,
+        default_exit_px: float,
+    ) -> Tuple[bool, float, float]:
+        """Пытается закрыть позицию по MARKET до liquidation_max_attempts раз. Возвращает (closed_ok, exit_px, rem_qty)."""
+        sym = symbol.upper().strip()
+        close_side: OrderSideType = "SELL" if side == "LONG" else "BUY"
+        exit_px = float(default_exit_px)
+        rem_hint = abs(float(fallback_qty))
+
+        for attempt in range(1, self.liquidation_max_attempts + 1):
+            live_qty = await self._fetch_live_side_qty(sym, side, rem_hint)
+            if live_qty <= self.qty_zero_epsilon:
+                return True, exit_px, 0.0
+
+            order_qty = self._round_qty(sym, live_qty)
+            if order_qty <= self.qty_zero_epsilon:
+                return True, exit_px, 0.0
+
+            res = await self.broker.make_order(
+                symbol=sym,
+                qty=order_qty,
+                side=close_side,
+                position_side=side,
+                order_type="MARKET",
+            )
+            if res.success and isinstance(res.data, dict):
+                avg_p = float(res.data.get("avgPrice", 0.0) or 0.0)
+                if avg_p > 0.0:
+                    exit_px = avg_p
+                exec_q = float(res.data.get("executedQty", 0.0) or 0.0)
+                rem_hint = max(0.0, live_qty - exec_q)
+                if rem_hint <= self.qty_zero_epsilon:
+                    return True, exit_px, 0.0
+                self.logger.warning(
+                    f"[{sym}][{side}] Partial MARKET close attempt {attempt}/{self.liquidation_max_attempts}: "
+                    f"exec={exec_q} rem={rem_hint}"
+                )
+            else:
+                self.logger.warning(
+                    f"[{sym}][{side}] MARKET liquidation attempt {attempt}/{self.liquidation_max_attempts} "
+                    f"failed: {res.error_msg}"
+                )
+                rem_hint = await self._fetch_live_side_qty(sym, side, live_qty)
+                if rem_hint <= self.qty_zero_epsilon:
+                    return True, exit_px, 0.0
+
+            if attempt < self.liquidation_max_attempts and self.liquidation_retry_delay_sec > 0.0:
+                await asyncio.sleep(self.liquidation_retry_delay_sec * attempt)
+
+        final_rem = await self._fetch_live_side_qty(sym, side, rem_hint)
+        if final_rem <= self.qty_zero_epsilon:
+            return True, exit_px, 0.0
+
+        self.logger.error(
+            f"[{sym}][{side}] CRITICAL: MARKET liquidation failed after {self.liquidation_max_attempts} attempts "
+            f"(remaining qty={final_rem:.6g}) -> keeping state ACTIVE for immediate retry"
+        )
+        return False, exit_px, final_rem
+
+    async def execute_edge_completion(self, state: GridPositionState, exit_price: float) -> Optional[CycleRecord]:
+        """Отменяет лимитки стороны, гарантированно ликвидирует остаток на краю разгрузки и собирает CycleRecord."""
         sym = state.symbol
         side = state.side
         await self.broker.cancel_orders_for_side(sym, side)
@@ -67,23 +144,17 @@ class CycleFinalizer:
             unit_q = state.single_level_qty or 0.0
             is_dust = unit_q > 0.0 and live_qty < unit_q
             reason = "EDGE_DUST_LIQ" if is_dust else "EDGE_REMAINDER_LIQ"
+            closed_ok, final_exit_px, rem_qty = await self._liquidate_side_with_retry(
+                sym, side, live_qty, exit_price
+            )
+            await self.broker.cancel_orders_for_side(sym, side)
+            if not closed_ok:
+                state.position_qty = rem_qty
+                return None
             detail = (
                 f"Edge reached with residual qty={live_qty:.6g} "
                 f"({'< 1 level dust' if is_dust else '>= 1 level remainder'}) -> MARKET liquidated"
             )
-            close_side: OrderSideType = "SELL" if side == "LONG" else "BUY"
-            res = await self.broker.make_order(
-                symbol=sym,
-                qty=live_qty,
-                side=close_side,
-                position_side=side,
-                order_type="MARKET",
-            )
-            if res.success and isinstance(res.data, dict):
-                avg_p = float(res.data.get("avgPrice", 0.0) or 0.0)
-                if avg_p > 0.0:
-                    final_exit_px = avg_p
-            await self.broker.cancel_orders_for_side(sym, side)
 
         return await self.build_cycle_record(state, exit_price=final_exit_px, reason=reason, detail=detail)
 
@@ -93,50 +164,36 @@ class CycleFinalizer:
         ref_price: float,
         reason: ExitReasonType,
         detail: str,
-    ) -> CycleRecord:
-        """Сначала снимает все лимитки стороны, затем ликвидирует позицию MARKET, контрольно чистит лимитки."""
+    ) -> Optional[CycleRecord]:
+        """Снимает лимитки стороны, гарантированно ликвидирует позицию MARKET с retry; при провале возвращает None."""
         sym = state.symbol
         side = state.side
         await self.broker.cancel_orders_for_side(sym, side)
-        live_qty = await self._fetch_live_side_qty(sym, side, state.position_qty)
-        exit_px = ref_price if ref_price > 0.0 else (state.avg_entry_price or state.entry_price or 0.0)
-
-        if live_qty > self.qty_zero_epsilon:
-            close_side: OrderSideType = "SELL" if side == "LONG" else "BUY"
-            res = await self.broker.make_order(
-                symbol=sym,
-                qty=live_qty,
-                side=close_side,
-                position_side=side,
-                order_type="MARKET",
-            )
-            if res.success and isinstance(res.data, dict):
-                avg_p = float(res.data.get("avgPrice", 0.0) or 0.0)
-                if avg_p > 0.0:
-                    exit_px = avg_p
-
+        default_px = ref_price if ref_price > 0.0 else (state.avg_entry_price or state.entry_price or 0.0)
+        closed_ok, exit_px, rem_qty = await self._liquidate_side_with_retry(
+            sym, side, state.position_qty, default_px
+        )
         await self.broker.cancel_orders_for_side(sym, side)
+        if not closed_ok:
+            state.position_qty = rem_qty
+            return None
         return await self.build_cycle_record(state, exit_price=exit_px, reason=reason, detail=detail)
 
-    async def execute_destructive_orphan_cleanup(self, symbol: str, side: SideType, live_qty: float) -> float:
-        """Никаких усыновлений: снимает лимитки стороны и ликвидирует деструктивный остаток по MARKET."""
+    async def execute_destructive_orphan_cleanup(
+        self, symbol: str, side: SideType, live_qty: float
+    ) -> Tuple[bool, float]:
+        """Никаких усыновлений: снимает лимитки стороны и ликвидирует деструктивный остаток по MARKET с retry."""
         sym = symbol.upper().strip()
         abs_qty = abs(float(live_qty))
         self.logger.warning(
             f"[{sym}][{side}] DESTRUCTIVE ORPHAN DETECTED (qty={abs_qty}, no saved grid) -> canceling & closing MARKET"
         )
         await self.broker.cancel_orders_for_side(sym, side)
+        closed_ok = True
         if abs_qty > self.qty_zero_epsilon:
-            close_side: OrderSideType = "SELL" if side == "LONG" else "BUY"
-            await self.broker.make_order(
-                symbol=sym,
-                qty=abs_qty,
-                side=close_side,
-                position_side=side,
-                order_type="MARKET",
-            )
+            closed_ok, _, _ = await self._liquidate_side_with_retry(sym, side, abs_qty, 0.0)
         await self.broker.cancel_orders_for_side(sym, side)
-        return abs_qty
+        return closed_ok, abs_qty
 
     async def build_cycle_record(
         self,

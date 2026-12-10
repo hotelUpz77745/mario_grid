@@ -220,7 +220,6 @@ class BinanceUserDataStream:
                     ws_url,
                     autoping=True,
                     heartbeat=self.cfg.heartbeat_sec,
-                    receive_timeout=self.cfg.receive_timeout_sec,
                     max_msg_size=0,
                 ) as ws:
                     self.is_connected = True
@@ -234,7 +233,7 @@ class BinanceUserDataStream:
 
                     while not self._stop.is_set() and not ws.closed:
                         try:
-                            msg = await asyncio.wait_for(ws.receive(), timeout=5.0)
+                            msg = await ws.receive(timeout=5.0)
                         except asyncio.TimeoutError:
                             continue
                         if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):

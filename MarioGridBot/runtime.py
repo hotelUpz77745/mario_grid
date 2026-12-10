@@ -346,7 +346,10 @@ class MarioGridRuntime:
                 GridStrategySlot(p, client, aggregator, markov_engine, fsm, reconciler, analytics, user_stream)
             )
 
-        price_stream = BinanceHotPriceStream(sorted(all_symbols), bf_cfg.ws_base_url, ws_cfg)
+        kline_intervals = sorted({s.passport.markov.candle_timeframe for s in slots})
+        price_stream = BinanceHotPriceStream(
+            sorted(all_symbols), bf_cfg.ws_base_url, ws_cfg, kline_intervals=kline_intervals
+        )
         public_client = BinanceFuturesAsyncClient(bf_cfg, "PUBLIC", "PUBLIC", api_key="", api_secret="")
 
         rt = cls(
@@ -429,14 +432,37 @@ class MarioGridRuntime:
     async def on_price_tick(self, tick: PriceTick) -> None:
         sym = tick.symbol
         for slot in self.slots:
-            if sym not in slot.passport.symbols:
+            if sym in slot.passport.symbols:
+                slot.fsm.on_price_tick(sym, tick.price)
+
+    async def on_closed_candle(self, interval: str, candle: Candle) -> None:
+        """Принимает официальную закрытую биржевую OHLCV-свечу (<sym>@kline_<tf> или REST-догонялка)."""
+        iv = interval.lower().strip()
+        sym = candle.symbol.upper().strip()
+        for slot in self.slots:
+            if slot.passport.markov.candle_timeframe != iv or sym not in slot.passport.symbols:
                 continue
-            slot.fsm.on_price_tick(sym, tick.price)
-            closed_bar = slot.aggregator.push_tick(sym, tick.price, tick.event_time_ms)
-            if closed_bar is not None:
-                signal = slot.markov_engine.update_and_evaluate(sym, closed_bar)
-                if signal is not None:
-                    await slot.fsm.handle_markov_signal(signal, slot.aggregator.get_recent_candles(sym))
+            if not slot.aggregator.record_closed_candle(candle):
+                continue
+            slot.fsm.on_price_tick(sym, candle.close)
+            signal = slot.markov_engine.update_and_evaluate(sym, candle)
+            if signal is not None:
+                await slot.fsm.handle_markov_signal(signal, slot.aggregator.get_recent_candles(sym))
+
+    async def _catchup_closed_candles_on_reconnect(self) -> None:
+        """Догружает пропущенные закрытые свечи через REST при реконнекте Price WS."""
+        now_ms = int(time.time() * 1000)
+        for slot in self.slots:
+            tf = slot.passport.markov.candle_timeframe
+            tf_ms = timeframe_to_ms(tf)
+            closed_end_ms = (now_ms // tf_ms) * tf_ms
+            for sym in slot.passport.symbols:
+                last_close = slot.aggregator.get_last_close_ts_ms(sym)
+                if last_close is None or last_close >= closed_end_ms:
+                    continue
+                bars = await self._fetch_klines_range(sym, tf, tf_ms, last_close, closed_end_ms)
+                for bar in bars:
+                    await self.on_closed_candle(tf, bar)
 
     async def _game_loop(self) -> None:
         last_reconcile = time.monotonic()
@@ -467,7 +493,14 @@ class MarioGridRuntime:
         await self.warmup_and_reconcile()
 
         tasks: List[asyncio.Task[Any]] = [
-            asyncio.create_task(self.price_stream.run(self.on_price_tick), name="mg_price_ws"),
+            asyncio.create_task(
+                self.price_stream.run(
+                    self.on_price_tick,
+                    on_closed_candle=self.on_closed_candle,
+                    on_reconnected=self._catchup_closed_candles_on_reconnect,
+                ),
+                name="mg_price_ws",
+            ),
             asyncio.create_task(self._game_loop(), name="mg_game_loop"),
         ]
         for slot in self.slots:
