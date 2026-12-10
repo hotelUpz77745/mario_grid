@@ -1,0 +1,164 @@
+{
+    "_file": "MarioGridBot/CFG/app.json",
+    "_role": "Единый источник истины системных настроек MarioGridBot (Binance Futures HEDGE, пул монет, сайзинг, WS/REST, TG)",
+    "app": {
+        "name": "MarioGridBot",
+        "auto_start": false,
+        "_desc_auto_start": "true = автостарт открытия новых сеток сразу после прогрева; false = старт в паузе до нажатия Start в Telegram (открытые сетки и SL всегда мониторятся)",
+        "game_loop_interval_sec": 0.1,
+        "_desc_game_loop_interval_sec": "Период главной игровой лупы проверки виртуального SL и тиков эквити в секундах (0.1 = 10 раз/сек)",
+        "rest_failsafe_sec": 20.0,
+        "_desc_rest_failsafe_sec": "Период фонового REST-аудита позиций и открытых лимитных ордеров (лечение дыр ping-pong сетки) в секундах (20.0 = раз в 20 сек)",
+        "price_init_timeout_sec": 30.0,
+        "_desc_price_init_timeout_sec": "Таймаут ожидания первых живых цен при старте в секундах",
+        "time_zone": "UTC"
+    },
+    "logging": {
+        "level": "INFO",
+        "_desc_level": "Уровень логирования: 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR'",
+        "max_log_lines": 15000,
+        "_desc_max_log_lines": "Максимум строк в logs/all.log перед ротацией",
+        "backup_count": 5,
+        "_desc_backup_count": "Количество хранимых ротированных файлов logs/all.log.1 .. N",
+        "log_to_console": true,
+        "log_to_file": true
+    },
+    "paths": {
+        "strategies_dir": "CFG/strategies",
+        "runtime_dir": "CFG/runtime",
+        "logs_dir": "logs",
+        "analytics_dir": "ANALYTICS"
+    },
+    "specs_cache": {
+        "path": "CACHE/specifications.json",
+        "_desc_path": "Путь к локальному кэшу спецификаций Binance Futures (tickSize, stepSize, minQty, minNotional)",
+        "ttl_sec": 86400,
+        "_desc_ttl_sec": "Время жизни кэша спецификаций в секундах (86400 = 24 часа)"
+    },
+    "analytics": {
+        "snapshot_interval_sec": 300,
+        "_desc_snapshot_interval_sec": "Период записи слепка эквити для графика в секундах (300 = 5 мин)",
+        "snapshot_retention_days": 30.0,
+        "_desc_snapshot_retention_days": "Горизонт хранения слепков графика эквити в днях (30.0 = 30 суток)",
+        "extrema_flush_sec": 5.0,
+        "_desc_extrema_flush_sec": "Минимальный интервал записи нового пика/дна эквити на диск в секундах"
+    },
+    "ws_price_stream": {
+        "chunk_size": 80,
+        "_desc_chunk_size": "Максимум символов на одно комбинированное WebSocket-соединение Binance",
+        "ping_sec": 15.0,
+        "_desc_ping_sec": "Интервал ping WebSocket в секундах",
+        "reconnect_min_sec": 1.0,
+        "_desc_reconnect_min_sec": "Минимальная пауза реконнекта WS в секундах",
+        "reconnect_max_sec": 25.0,
+        "_desc_reconnect_max_sec": "Максимальная пауза реконнекта WS при экспоненциальном backoff в секундах",
+        "throttle_ms": 100,
+        "_desc_throttle_ms": "Троттлинг обработки тиков по одному символу в мс (100 = не чаще 10 тиков/сек на монету; null = без троттлинга)"
+    },
+    "user_data_stream": {
+        "keepalive_interval_sec": 1500.0,
+        "_desc_keepalive_interval_sec": "Период продления listenKey Binance User Data Stream в секундах (1500 = 25 мин, строго < 30 мин)",
+        "heartbeat_sec": 15.0,
+        "_desc_heartbeat_sec": "Интервал WS heartbeat User Data Stream в секундах",
+        "receive_timeout_sec": 30.0,
+        "_desc_receive_timeout_sec": "Таймаут сокета User Data Stream в секундах",
+        "reconnect_delay_sec": 2.0,
+        "_desc_reconnect_delay_sec": "Пауза перед переподключением User Data Stream в секундах"
+    },
+    "binance_futures": {
+        "base_url": "https://fapi.binance.com",
+        "_desc_base_url": "REST-адрес Binance USD-M Futures (строго HEDGE Mode; бот не меняет плечо и тип маржи)",
+        "ws_base_url": "wss://fstream.binance.com",
+        "_desc_ws_base_url": "WebSocket-адрес Binance USD-M Futures",
+        "recv_window_ms": 20000,
+        "_desc_recv_window_ms": "Окно валидности подписанного запроса в миллисекундах (20000 = 20 сек)",
+        "timeout_sec": 10.0,
+        "_desc_timeout_sec": "Таймаут HTTP-запросов в секундах",
+        "time_slack_sec": 0.15,
+        "_desc_time_slack_sec": "Сдвиг локальной метки timestamp назад в секундах (защита от рассинхрона часов)",
+        "api_rate_limit_sec": 0.15,
+        "_desc_api_rate_limit_sec": "Минимальный интервал между последовательными REST-запросами в секундах (0.15 = ~6.6 req/s, безопасно для Binance Futures)",
+        "batch_order_size": 5,
+        "_desc_batch_order_size": "Максимум ордеров в одном запросе POST /fapi/v1/batchOrders (жёсткий лимит Binance Futures = 5)",
+        "kline_rate_limit_sec": 0.25,
+        "_desc_kline_rate_limit_sec": "Минимальный интервал между запросами исторических свечей /fapi/v1/klines в секундах",
+        "warmup_days": 220,
+        "_desc_warmup_days": "Прогрев 4H свечами при старте в днях (220 >= 20d return + 180d GMM + 15d Markov)",
+        "taker_fee_pct": 0.05,
+        "_desc_taker_fee_pct": "Оценочная комиссия taker в процентах от 100 (0.05 = 0.05%, используется как фоллбек расчёта)",
+        "maker_fee_pct": 0.02,
+        "_desc_maker_fee_pct": "Оценочная комиссия maker в процентах от 100 (0.02 = 0.02%, для лимитных ордеров сетки)",
+        "min_notional_safety_pct": 5.0,
+        "_desc_min_notional_safety_pct": "Запас поверх биржевого minNotional в процентах от 100 (5.0 = +5% к minNotional при валидации каждого уровня сетки)",
+        "qty_zero_epsilon": 1e-8,
+        "_desc_qty_zero_epsilon": "Порог обнуления количества контрактов (<= 1e-8 считается нулевой позицией)"
+    },
+    "telegram": {
+        "enabled": true,
+        "_desc_enabled": "true = включить Telegram-панель управления, алерты и дашборд аналитики; false = выключить",
+        "allowed_users": [
+            610822492
+        ],
+        "_desc_allowed_users": "Список числовых Telegram user_id. Пустой список [] = доступ всем. Токен TG_TOKEN задаётся строго в .env."
+    },
+    "active_strategies": {
+        "markov_grid_main": {
+            "enabled": true,
+            "_desc_enabled": "Включение данного торгового слота",
+            "passport": "markov_grid_arith_hybrid.json",
+            "_desc_passport": "Имя файла паспорта стратегии из CFG/strategies/ (arith_static | arith_markov_strength | arith_vpvr | arith_hybrid | fibo_custom)",
+            "api_key_name": "API_KEY",
+            "_desc_api_key_name": "Имя переменной API-ключа в корневом .env",
+            "api_secret_name": "API_SECRET",
+            "_desc_api_secret_name": "Имя переменной API-секрета в корневом .env",
+            "start_balance_usd": 1000.0,
+            "_desc_start_balance_usd": "Стартовый расчётный капитал слота в USDT (1000.0 = 1000 USDT)",
+            "max_open_grids": 10,
+            "_desc_max_open_grids": "Максимум одновременно активных сеток (сторон: LONG и SHORT по одной монете при hedge_mode=true считаются как 2 сетки)",
+            "sizing": {
+                "mode": "risk_parity_grid",
+                "_desc_mode": "Три унифицированных режима бюджета на 1 сетку (без плеча в расчётах): 'fixed' | 'reinvest' | 'risk_parity_grid' (по границе рисков до SL сетки)",
+                "fixed": {
+                    "notional_usd": 300.0,
+                    "_desc_notional_usd": "Фиксированный общий номинальный бюджет одной сетки в USDT (300.0 = 300 USDT на все уровни сетки)",
+                    "apply_signal_multipliers": true,
+                    "_desc_apply_signal_multipliers": "true = умножать базовый бюджет на confidence_multiplier Маркова; false = строго notional_usd"
+                },
+                "reinvest": {
+                    "notional_equity_pct": 25.0,
+                    "_desc_notional_equity_pct": "Общий номинальный бюджет 1 сетки в процентах от текущего equity (25.0 = 25% -> при 1000 USDT бюджет сетки = 250 USDT)",
+                    "apply_signal_multipliers": true,
+                    "_desc_apply_signal_multipliers": "true = умножать базовый бюджет на confidence_multiplier Маркова"
+                },
+                "risk_parity_grid": {
+                    "risk_per_trade_usd": 25.0,
+                    "_desc_risk_per_trade_usd": "Фиксированный допустимый риск в USDT при полном наборе закупочной зоны сетки до её SL (25.0 = 25 USDT; работает когда risk_per_trade_equity_pct = null)",
+                    "risk_per_trade_equity_pct": null,
+                    "_desc_risk_per_trade_equity_pct": "Опциональный автореинвест риска в процентах от текущего equity (null = выключен; например 2.5 = 2.5% от equity до SL сетки)",
+                    "min_notional_usd": 150.0,
+                    "_desc_min_notional_usd": "Минимальный защитный номинал 1 сетки в USDT (150.0 = 150 USDT, чтобы каждый уровень проходил minNotional)",
+                    "max_notional_usd": 800.0,
+                    "_desc_max_notional_usd": "Максимальный защитный потолок номинала 1 сетки в USDT (800.0 = 800 USDT)",
+                    "apply_signal_multipliers": true,
+                    "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
+                }
+            },
+            "symbols": [
+                "ADAUSDT",
+                "SOLUSDT",
+                "AVAXUSDT",
+                "DOGEUSDT",
+                "1000SHIBUSDT",
+                "HBARUSDT",
+                "SUIUSDT",
+                "UNIUSDT",
+                "XRPUSDT",
+                "BCHUSDT",
+                "BNBUSDT",
+                "ETHUSDT",
+                "LINKUSDT",
+                "XLMUSDT"
+            ]
+        }
+    }
+}

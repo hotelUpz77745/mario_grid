@@ -1,0 +1,28 @@
+# Path: .gitignore
+# Role: Git ignore rules for MarioGrid workspace
+
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+.env
+logs/
+*.log
+*.log.*
+MarioGridBot/logs/
+MarioGridBot/CACHE/
+MarioGridBot/CFG/runtime/
+MarioGridBot/ANALYTICS/STATS/
+MarioGridBot/ANALYTICS/LEDGERS/
+MarioGridBot/ANALYTICS/images/
+MarioGridPaper/logs/
+MarioGridPaper/CACHE/
+MarioGridPaper/CFG/runtime/
+MarioGridPaper/ANALYTICS/
+MarioGridBacktest/CACHE/
+MarioGridBacktest/DATA/
+MarioGridBacktest/REPORTS/
+.DS_Store
+Thumbs.db
