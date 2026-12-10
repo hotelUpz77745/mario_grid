@@ -1,0 +1,337 @@
+# Path: MarioGridBot/CORE/models.py
+# Role: Типизированные доменные модели свечей, сигналов Маркова, уровней сетки, состояния позиции FSM и циклов аналитики
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Dict, List, Literal, Optional
+
+
+SideType = Literal["LONG", "SHORT"]
+OrderSideType = Literal["BUY", "SELL"]
+LevelRoleType = Literal["ACCUMULATE", "ANCHOR", "UNLOAD"]
+LevelOrderStatus = Literal["IDLE", "PLACING", "OPEN", "FILLED", "CANCELED", "FAILED"]
+ExitReasonType = Literal[
+    "EDGE_TP",
+    "EDGE_DUST_LIQ",
+    "EDGE_REMAINDER_LIQ",
+    "STOP_LOSS",
+    "EXTERNAL_CLOSE",
+    "DESTRUCTIVE_RESET",
+    "MANUAL_CLOSE",
+]
+
+
+class PositionLifecycleState(str, Enum):
+    """Жёсткая машина состояний жизненного цикла одной стороны (symbol, side)."""
+
+    IDLE = "IDLE"
+    PENDING_ENTRY = "PENDING_ENTRY"
+    PLACING_GRID = "PLACING_GRID"
+    ACTIVE = "ACTIVE"
+    CLOSING = "CLOSING"
+    FINALIZING = "FINALIZING"
+
+
+@dataclass(frozen=True, slots=True)
+class Candle:
+    """Закрытая OHLCV-свеча (границы UTC в миллисекундах)."""
+
+    symbol: str
+    open_ts_ms: int
+    close_ts_ms: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+
+
+@dataclass(frozen=True, slots=True)
+class MarkovSignalEvent:
+    """Направленный сигнал открытия сетки, сгенерированный индикатором Маркова."""
+
+    symbol: str
+    side: SideType
+    signal_ts_ms: int
+    ref_price: float
+    regime_state: str
+    net_score_ratio: float
+    persistence_ratio: float
+    confidence_multiplier: float
+    entry_atr: Optional[float]
+    efficiency_ratio: Optional[float]
+    diagnostics: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class GridLevelState:
+    """Состояние одного ценового узла Ping-Pong сетки (сериализуется в JSON рантайма)."""
+
+    index: int
+    price: float
+    role: LevelRoleType
+    order_side: Optional[OrderSideType] = None
+    base_qty: float = 0.0
+    order_qty: float = 0.0
+    volume_share_ratio: Optional[float] = None
+    order_id: Optional[int] = None
+    client_order_id: Optional[str] = None
+    status: LevelOrderStatus = "IDLE"
+    filled_qty: float = 0.0
+    avg_fill_price: Optional[float] = None
+    fills_count: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "index": int(self.index),
+            "price": float(self.price),
+            "role": str(self.role),
+            "order_side": str(self.order_side) if self.order_side is not None else None,
+            "base_qty": float(self.base_qty),
+            "order_qty": float(self.order_qty),
+            "volume_share_ratio": (
+                float(self.volume_share_ratio) if self.volume_share_ratio is not None else None
+            ),
+            "order_id": int(self.order_id) if self.order_id is not None else None,
+            "client_order_id": str(self.client_order_id) if self.client_order_id is not None else None,
+            "status": str(self.status),
+            "filled_qty": float(self.filled_qty),
+            "avg_fill_price": float(self.avg_fill_price) if self.avg_fill_price is not None else None,
+            "fills_count": int(self.fills_count),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "GridLevelState":
+        return cls(
+            index=int(raw["index"]),
+            price=float(raw["price"]),
+            role=raw["role"],
+            order_side=raw["order_side"],
+            base_qty=float(raw["base_qty"]),
+            order_qty=float(raw["order_qty"]),
+            volume_share_ratio=(
+                float(raw["volume_share_ratio"]) if raw["volume_share_ratio"] is not None else None
+            ),
+            order_id=int(raw["order_id"]) if raw["order_id"] is not None else None,
+            client_order_id=str(raw["client_order_id"]) if raw["client_order_id"] is not None else None,
+            status=raw["status"],
+            filled_qty=float(raw["filled_qty"]),
+            avg_fill_price=float(raw["avg_fill_price"]) if raw["avg_fill_price"] is not None else None,
+            fills_count=int(raw["fills_count"]),
+        )
+
+
+@dataclass
+class GridPositionState:
+    """
+    Каноническая модель состояния позиции и сетки по одной стороне (symbol, side).
+    Все цены, индексы и метаданные в состоянии IDLE строго None;
+    безопасные аддитивные счётчики и физический объём контрактов — 0 / 0.0.
+    """
+
+    symbol: str
+    side: SideType
+    lifecycle: PositionLifecycleState = PositionLifecycleState.IDLE
+
+    # Флаги идемпотентности (дублируют инварианты для прозрачности в JSON)
+    pending_entry: bool = False
+    in_position: bool = False
+    is_closing: bool = False
+
+    # Метаданные и координаты открытой позиции
+    cycle_id: Optional[str] = None
+    opened_ts_ms: Optional[int] = None
+    entry_price: Optional[float] = None
+    avg_entry_price: Optional[float] = None
+    position_qty: float = 0.0
+    initial_entry_qty: Optional[float] = None
+    allocated_notional_usd: Optional[float] = None
+
+    # Геометрия сетки, ползунок и стоп-лосс
+    grid_mode: Optional[str] = None
+    zone_ratio_mode: Optional[str] = None
+    unload_zone_ratio: Optional[float] = None
+    lower_price: Optional[float] = None
+    upper_price: Optional[float] = None
+    stop_loss_price: Optional[float] = None
+    anchor_index: Optional[int] = None
+    cur_grid_index: Optional[int] = None
+    single_level_qty: Optional[float] = None
+    levels: List[GridLevelState] = field(default_factory=list)
+
+    # Оперативные счётчики текущего цикла
+    grid_fills_count: int = 0
+    realized_grid_pnl_usd: float = 0.0
+    accrued_fees_usd: float = 0.0
+    exit_reason: Optional[ExitReasonType] = None
+    exit_detail: Optional[str] = None
+    last_updated_ts_ms: Optional[int] = None
+
+    def can_accept_entry(self) -> bool:
+        """Инвариант идемпотентности: повторный вход в ту же сторону разрешён строго из IDLE."""
+        return (
+            self.lifecycle == PositionLifecycleState.IDLE
+            and not self.pending_entry
+            and not self.in_position
+            and not self.is_closing
+        )
+
+    def has_saved_grid(self) -> bool:
+        return bool(self.levels) and self.cur_grid_index is not None and self.stop_loss_price is not None
+
+    def final_unload_edge_index(self) -> Optional[int]:
+        if not self.levels:
+            return None
+        return (len(self.levels) - 1) if self.side == "LONG" else 0
+
+    def outer_accumulate_edge_index(self) -> Optional[int]:
+        if not self.levels:
+            return None
+        return 0 if self.side == "LONG" else (len(self.levels) - 1)
+
+    def expected_role_for_index(self, idx: int) -> LevelRoleType:
+        if self.cur_grid_index is None or idx == self.cur_grid_index:
+            return "ANCHOR"
+        if self.side == "LONG":
+            return "ACCUMULATE" if idx < self.cur_grid_index else "UNLOAD"
+        return "ACCUMULATE" if idx > self.cur_grid_index else "UNLOAD"
+
+    def expected_order_side_for_index(self, idx: int) -> Optional[OrderSideType]:
+        role = self.expected_role_for_index(idx)
+        if role == "ANCHOR":
+            return None
+        if self.side == "LONG":
+            return "BUY" if role == "ACCUMULATE" else "SELL"
+        return "SELL" if role == "ACCUMULATE" else "BUY"
+
+    def reset_to_default(self, now_ts_ms: Optional[int] = None) -> None:
+        """Полный сброс состояния стороны в канонический дефолт IDLE."""
+        self.lifecycle = PositionLifecycleState.IDLE
+        self.pending_entry = False
+        self.in_position = False
+        self.is_closing = False
+        self.cycle_id = None
+        self.opened_ts_ms = None
+        self.entry_price = None
+        self.avg_entry_price = None
+        self.position_qty = 0.0
+        self.initial_entry_qty = None
+        self.allocated_notional_usd = None
+        self.grid_mode = None
+        self.zone_ratio_mode = None
+        self.unload_zone_ratio = None
+        self.lower_price = None
+        self.upper_price = None
+        self.stop_loss_price = None
+        self.anchor_index = None
+        self.cur_grid_index = None
+        self.single_level_qty = None
+        self.levels = []
+        self.grid_fills_count = 0
+        self.realized_grid_pnl_usd = 0.0
+        self.accrued_fees_usd = 0.0
+        self.exit_reason = None
+        self.exit_detail = None
+        self.last_updated_ts_ms = now_ts_ms
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "side": self.side,
+            "lifecycle": self.lifecycle.value,
+            "pending_entry": bool(self.pending_entry),
+            "in_position": bool(self.in_position),
+            "is_closing": bool(self.is_closing),
+            "cycle_id": self.cycle_id,
+            "opened_ts_ms": self.opened_ts_ms,
+            "entry_price": self.entry_price,
+            "avg_entry_price": self.avg_entry_price,
+            "position_qty": float(self.position_qty),
+            "initial_entry_qty": self.initial_entry_qty,
+            "allocated_notional_usd": self.allocated_notional_usd,
+            "grid_mode": self.grid_mode,
+            "zone_ratio_mode": self.zone_ratio_mode,
+            "unload_zone_ratio": self.unload_zone_ratio,
+            "lower_price": self.lower_price,
+            "upper_price": self.upper_price,
+            "stop_loss_price": self.stop_loss_price,
+            "anchor_index": self.anchor_index,
+            "cur_grid_index": self.cur_grid_index,
+            "single_level_qty": self.single_level_qty,
+            "levels": [lvl.to_dict() for lvl in self.levels],
+            "grid_fills_count": int(self.grid_fills_count),
+            "realized_grid_pnl_usd": round(float(self.realized_grid_pnl_usd), 6),
+            "accrued_fees_usd": round(float(self.accrued_fees_usd), 6),
+            "exit_reason": self.exit_reason,
+            "exit_detail": self.exit_detail,
+            "last_updated_ts_ms": self.last_updated_ts_ms,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "GridPositionState":
+        return cls(
+            symbol=str(raw["symbol"]).upper().strip(),
+            side=raw["side"],
+            lifecycle=PositionLifecycleState(str(raw["lifecycle"])),
+            pending_entry=bool(raw["pending_entry"]),
+            in_position=bool(raw["in_position"]),
+            is_closing=bool(raw["is_closing"]),
+            cycle_id=str(raw["cycle_id"]) if raw["cycle_id"] is not None else None,
+            opened_ts_ms=int(raw["opened_ts_ms"]) if raw["opened_ts_ms"] is not None else None,
+            entry_price=float(raw["entry_price"]) if raw["entry_price"] is not None else None,
+            avg_entry_price=float(raw["avg_entry_price"]) if raw["avg_entry_price"] is not None else None,
+            position_qty=float(raw["position_qty"]),
+            initial_entry_qty=(
+                float(raw["initial_entry_qty"]) if raw["initial_entry_qty"] is not None else None
+            ),
+            allocated_notional_usd=(
+                float(raw["allocated_notional_usd"]) if raw["allocated_notional_usd"] is not None else None
+            ),
+            grid_mode=str(raw["grid_mode"]) if raw["grid_mode"] is not None else None,
+            zone_ratio_mode=str(raw["zone_ratio_mode"]) if raw["zone_ratio_mode"] is not None else None,
+            unload_zone_ratio=(
+                float(raw["unload_zone_ratio"]) if raw["unload_zone_ratio"] is not None else None
+            ),
+            lower_price=float(raw["lower_price"]) if raw["lower_price"] is not None else None,
+            upper_price=float(raw["upper_price"]) if raw["upper_price"] is not None else None,
+            stop_loss_price=float(raw["stop_loss_price"]) if raw["stop_loss_price"] is not None else None,
+            anchor_index=int(raw["anchor_index"]) if raw["anchor_index"] is not None else None,
+            cur_grid_index=int(raw["cur_grid_index"]) if raw["cur_grid_index"] is not None else None,
+            single_level_qty=(
+                float(raw["single_level_qty"]) if raw["single_level_qty"] is not None else None
+            ),
+            levels=[GridLevelState.from_dict(item) for item in raw["levels"]],
+            grid_fills_count=int(raw["grid_fills_count"]),
+            realized_grid_pnl_usd=float(raw["realized_grid_pnl_usd"]),
+            accrued_fees_usd=float(raw["accrued_fees_usd"]),
+            exit_reason=raw["exit_reason"],
+            exit_detail=str(raw["exit_detail"]) if raw["exit_detail"] is not None else None,
+            last_updated_ts_ms=(
+                int(raw["last_updated_ts_ms"]) if raw["last_updated_ts_ms"] is not None else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CycleRecord:
+    """Финальная запись завершённого сеточного цикла для идемпотентной аналитики."""
+
+    cycle_id: str
+    symbol: str
+    side: SideType
+    opened_ts_ms: int
+    closed_ts_ms: int
+    entry_price: float
+    exit_price: float
+    allocated_notional_usd: float
+    grid_mode: str
+    zone_ratio_mode: str
+    grid_fills_count: int
+    gross_pnl_usd: float
+    fees_usd: float
+    funding_usd: float
+    net_pnl_usd: float
+    exit_reason: ExitReasonType
+    exit_detail: Optional[str] = None
