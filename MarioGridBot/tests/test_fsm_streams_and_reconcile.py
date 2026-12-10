@@ -1,0 +1,428 @@
+# Path: MarioGridBot/tests/test_fsm_streams_and_reconcile.py
+# Role: Интеграционные async-тесты FSM, UserDataStream (ORDER_TRADE_UPDATE + ACCOUNT_UPDATE), hedge_mode, SL, края, деструкции и графика
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+os.environ["MARIOGRID_SILENT"] = "1"
+
+from MarioGridBot.ANALYTICS.formatters import format_active_grids_html, format_analytics_dashboard_html
+from MarioGridBot.ANALYTICS.grid_analytics import GridAnalyticsManager
+from MarioGridBot.ANALYTICS.plotter import MATPLOTLIB_AVAILABLE, generate_equity_curve
+from MarioGridBot.API.BINANCE.order_validator import APIResponse
+from MarioGridBot.API.BINANCE.user_data_stream import BinanceUserDataStream
+from MarioGridBot.CORE.config_loader import StrictConfigLoader, UserDataStreamConfig
+from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
+from MarioGridBot.CORE.FSM.reconciler import ExchangeReconciler
+from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
+from MarioGridBot.CORE.GRID.grid_validator import GridValidator
+from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
+from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
+from MarioGridBot.CORE.models import Candle, MarkovSignalEvent, PositionLifecycleState, SideType
+from MarioGridBot.CORE.runtime_state_store import RuntimeStateStore
+from MarioGridBot.CORE.spec_manager import SpecManager
+
+
+BOT_DIR = Path(__file__).resolve().parent.parent
+APP_CFG_PATH = BOT_DIR / "CFG" / "app.json"
+STRATEGIES_DIR = BOT_DIR / "CFG" / "strategies"
+
+
+class MockBinanceExchange:
+    """Мок-биржа Binance USD-M Futures HEDGE с книгой открытых лимиток и историей вызовов."""
+
+    def __init__(self) -> None:
+        self._next_oid = 1000
+        self.prices: Dict[str, float] = {"SOLUSDT": 100.0, "ADAUSDT": 1.0}
+        self.positions: Dict[Tuple[str, str], Dict[str, float]] = {}
+        self.open_orders: Dict[int, Dict[str, Any]] = {}
+        self.market_orders_log: List[Dict[str, Any]] = []
+        self.cancel_calls: List[Tuple[str, List[int]]] = []
+
+    def set_position(self, symbol: str, side: SideType, qty: float, entry_price: float) -> None:
+        if abs(qty) <= 1e-8:
+            self.positions.pop((symbol, side), None)
+        else:
+            self.positions[(symbol, side)] = {"qty": abs(qty), "entry": float(entry_price)}
+
+    async def make_order(
+        self,
+        symbol: str,
+        qty: float,
+        side: str,
+        position_side: SideType,
+        order_type: str = "MARKET",
+        price: Optional[float] = None,
+        client_order_id: Optional[str] = None,
+    ) -> APIResponse:
+        oid = self._next_oid
+        self._next_oid += 1
+        sym = symbol.upper()
+        if order_type == "MARKET":
+            px = self.prices.get(sym, 100.0)
+            self.market_orders_log.append(
+                {"symbol": sym, "side": side, "positionSide": position_side, "qty": qty, "price": px}
+            )
+            cur = self.positions.get((sym, position_side), {"qty": 0.0, "entry": px})
+            is_open = (position_side == "LONG" and side == "BUY") or (position_side == "SHORT" and side == "SELL")
+            if is_open:
+                new_q = cur["qty"] + qty
+                new_ep = ((cur["qty"] * cur["entry"]) + (qty * px)) / new_q if new_q > 0 else px
+                self.set_position(sym, position_side, new_q, new_ep)
+            else:
+                new_q = max(0.0, cur["qty"] - qty)
+                self.set_position(sym, position_side, new_q, cur["entry"])
+            return APIResponse(
+                success=True,
+                data={"orderId": oid, "status": "FILLED", "executedQty": str(qty), "avgPrice": str(px)},
+            )
+
+        assert price is not None
+        order = {
+            "orderId": oid,
+            "symbol": sym,
+            "side": side,
+            "positionSide": position_side,
+            "type": "LIMIT",
+            "status": "NEW",
+            "price": str(price),
+            "origQty": str(qty),
+            "executedQty": "0.0",
+            "clientOrderId": client_order_id or "",
+        }
+        self.open_orders[oid] = order
+        return APIResponse(success=True, data=dict(order))
+
+    async def place_batch_limit_orders(self, order_specs: List[Dict[str, Any]]) -> List[APIResponse]:
+        out: List[APIResponse] = []
+        for s in order_specs:
+            out.append(
+                await self.make_order(
+                    symbol=s["symbol"],
+                    qty=s["qty"],
+                    side=s["side"],
+                    position_side=s["position_side"],
+                    order_type="LIMIT",
+                    price=s["price"],
+                    client_order_id=s.get("client_order_id"),
+                )
+            )
+        return out
+
+    async def cancel_limit_orders(self, symbol: str, order_id_list: Sequence[int]) -> APIResponse:
+        ids = [int(i) for i in order_id_list]
+        self.cancel_calls.append((symbol, ids))
+        for oid in ids:
+            self.open_orders.pop(oid, None)
+        return APIResponse(success=True, data=[{"orderId": i, "status": "CANCELED"} for i in ids])
+
+    async def cancel_orders_for_side(self, symbol: str, position_side: SideType) -> APIResponse:
+        ids = [
+            oid
+            for oid, o in list(self.open_orders.items())
+            if o["symbol"] == symbol and o["positionSide"] == position_side
+        ]
+        return await self.cancel_limit_orders(symbol, ids)
+
+    async def fetch_positions(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for (sym, ps), info in self.positions.items():
+            if symbol and sym != symbol:
+                continue
+            amt = info["qty"] if ps == "LONG" else -info["qty"]
+            out.append({"symbol": sym, "positionSide": ps, "positionAmt": str(amt), "entryPrice": str(info["entry"])})
+        return out
+
+    async def fetch_open_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        return [dict(o) for o in self.open_orders.values() if (symbol is None or o["symbol"] == symbol)]
+
+    async def fetch_user_trades(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+        return []
+
+    async def fetch_income(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+        return []
+
+    async def get_prices_bulk(self, symbols: Sequence[str]) -> Dict[str, float]:
+        return {s: self.prices.get(s, 100.0) for s in symbols}
+
+    def simulate_limit_fill_payload(self, order_id: int, realized_pnl: float = 0.0) -> Dict[str, Any]:
+        o = self.open_orders.pop(order_id)
+        sym = o["symbol"]
+        ps = o["positionSide"]
+        oside = o["side"]
+        px = float(o["price"])
+        qty = float(o["origQty"])
+        cur = self.positions.get((sym, ps), {"qty": 0.0, "entry": px})
+        is_open = (ps == "LONG" and oside == "BUY") or (ps == "SHORT" and oside == "SELL")
+        if is_open:
+            new_q = cur["qty"] + qty
+            new_ep = ((cur["qty"] * cur["entry"]) + (qty * px)) / new_q
+            self.set_position(sym, ps, new_q, new_ep)
+        else:
+            self.set_position(sym, ps, max(0.0, cur["qty"] - qty), cur["entry"])
+        return {
+            "e": "ORDER_TRADE_UPDATE",
+            "E": 1_700_000_010_000,
+            "o": {
+                "s": sym,
+                "c": o["clientOrderId"],
+                "S": oside,
+                "o": "LIMIT",
+                "q": str(qty),
+                "p": str(px),
+                "ap": str(px),
+                "X": "FILLED",
+                "i": order_id,
+                "l": str(qty),
+                "z": str(qty),
+                "n": "0.02",
+                "N": "USDT",
+                "ps": ps,
+                "rp": str(realized_pnl),
+            },
+        }
+
+
+class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
+    def _build_stack(
+        self,
+        tmp_dir: Path,
+        hedge_mode: bool = False,
+        max_open_grids: int = 10,
+        exchange: Optional[MockBinanceExchange] = None,
+    ) -> Tuple[PositionLifecycleFSM, ExchangeReconciler, MockBinanceExchange, GridAnalyticsManager, BinanceUserDataStream]:
+        app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
+        slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_main"])
+        slot_cfg["symbols"] = ["SOLUSDT", "ADAUSDT"]
+        slot_cfg["max_open_grids"] = max_open_grids
+        passport = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "markov_grid_arith_static.json", "test_slot", slot_cfg
+        )
+        passport = dataclasses.replace(passport, hedge_mode=hedge_mode)
+
+        specs = SpecManager(
+            specs_cfg={
+                "SOLUSDT": {"tick_size": "0.01", "step_size": "0.01", "min_qty": "0.01", "min_notional_usd": 5.0},
+                "ADAUSDT": {"tick_size": "0.0001", "step_size": "1", "min_qty": "1", "min_notional_usd": 5.0},
+            }
+        )
+        ex = exchange or MockBinanceExchange()
+        store = RuntimeStateStore(tmp_dir / "runtime")
+        analytics = GridAnalyticsManager(
+            slot_id=passport.slot_id,
+            strategy_id=passport.strategy_id,
+            start_balance_usd=1000.0,
+            storage_dir=tmp_dir / "analytics",
+            symbols=passport.symbols,
+            snapshot_interval_sec=300,
+            snapshot_retention_days=30.0,
+            extrema_flush_sec=0.0,
+        )
+        fsm = PositionLifecycleFSM(
+            passport=passport,
+            client=ex,
+            spec_manager=specs,
+            runtime_store=store,
+            zone_resolver=ZoneRatioResolverFactory.create(passport.zone_ratio),
+            grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs),
+            grid_validator=GridValidator(specs, min_notional_safety_ratio=0.05),
+            topology_healer=GridTopologyHealer(specs, True, 0.05, 1e-8),
+            analytics=analytics,
+            qty_zero_epsilon=1e-8,
+            taker_fee_rate=0.0005,
+        )
+        fsm.set_trading_enabled(True)
+        fsm.on_price_tick("SOLUSDT", 100.0)
+        fsm.on_price_tick("ADAUSDT", 1.0)
+        reconciler = ExchangeReconciler(fsm)
+        uds = BinanceUserDataStream(
+            api_key="test",
+            rest_base_url="https://fapi.binance.com",
+            ws_base_url="wss://fstream.binance.com",
+            cfg=UserDataStreamConfig(1500.0, 15.0, 30.0, 2.0),
+            target_symbols=passport.symbols,
+            on_position_update=fsm.on_position_update,
+            on_order_update=fsm.on_order_trade_update,
+        )
+        return fsm, reconciler, ex, analytics, uds
+
+    @staticmethod
+    def _signal(symbol: str, side: SideType, px: float = 100.0) -> MarkovSignalEvent:
+        return MarkovSignalEvent(
+            symbol=symbol,
+            side=side,
+            signal_ts_ms=1_700_000_000_000,
+            ref_price=px,
+            regime_state="BULL" if side == "LONG" else "BEAR",
+            net_score_ratio=0.5 if side == "LONG" else -0.5,
+            persistence_ratio=0.85,
+            confidence_multiplier=1.0,
+            entry_atr=2.0,
+            efficiency_ratio=0.35,
+        )
+
+    async def test_idempotency_hedge_mode_and_max_open_grids_by_side(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # hedge_mode=False: дубль LONG и встречный SHORT скипаются
+            fsm, _, _, _, _ = self._build_stack(Path(td) / "no_hedge", hedge_mode=False)
+            self.assertTrue(await fsm.handle_markov_signal(self._signal("SOLUSDT", "LONG"), []))
+            self.assertFalse(await fsm.handle_markov_signal(self._signal("SOLUSDT", "LONG"), []))
+            self.assertFalse(await fsm.handle_markov_signal(self._signal("SOLUSDT", "SHORT"), []))
+            self.assertEqual(fsm.count_active_grids(), 1)
+
+            # hedge_mode=True, max_open_grids=2: LONG+SHORT по SOLUSDT = 2 стороны -> 3-я на ADAUSDT блокируется
+            fsm_h, _, _, _, _ = self._build_stack(Path(td) / "with_hedge", hedge_mode=True, max_open_grids=2)
+            self.assertTrue(await fsm_h.handle_markov_signal(self._signal("SOLUSDT", "LONG"), []))
+            self.assertTrue(await fsm_h.handle_markov_signal(self._signal("SOLUSDT", "SHORT"), []))
+            self.assertEqual(fsm_h.count_active_grids(), 2)
+            self.assertFalse(await fsm_h.handle_markov_signal(self._signal("ADAUSDT", "LONG", 1.0), []))
+
+    async def test_stream_ping_pong_fill_edge_liquidation_and_matplotlib_chart(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fsm, _, ex, analytics, uds = self._build_stack(Path(td), hedge_mode=False)
+            self.assertTrue(await fsm.handle_markov_signal(self._signal("SOLUSDT", "LONG"), []))
+            st = fsm.states["SOLUSDT"]["LONG"]
+            self.assertEqual(st.lifecycle, PositionLifecycleState.ACTIVE)
+            anchor_idx = st.cur_grid_index
+            assert anchor_idx is not None
+
+            # 1. Имитируем исполнение закупочного лимита ниже ползунка через UserDataStream (ORDER_TRADE_UPDATE)
+            buy_lvl = st.levels[anchor_idx - 1]
+            assert buy_lvl.order_id is not None
+            ev_buy = ex.simulate_limit_fill_payload(buy_lvl.order_id, realized_pnl=0.0)
+            ex.prices["SOLUSDT"] = buy_lvl.price + 0.1
+            fsm.on_price_tick("SOLUSDT", buy_lvl.price + 0.1)
+            await uds.dispatch_raw_event(ev_buy)
+
+            # Ползунок сдвинулся на anchor_idx - 1, а на старом anchor_idx выставился новый SELL!
+            self.assertEqual(st.cur_grid_index, anchor_idx - 1)
+            self.assertEqual(st.levels[anchor_idx].order_side, "SELL")
+            self.assertEqual(st.levels[anchor_idx].status, "OPEN")
+            self.assertIsNotNone(st.levels[anchor_idx].order_id)
+
+            # 2. Край разгрузки с остатком >= 1 уровня -> обязан ликвидировать весь остаток MARKET!
+            edge_idx = st.final_unload_edge_index()
+            assert edge_idx is not None
+            edge_lvl = st.levels[edge_idx]
+            assert edge_lvl.order_id is not None
+            # Симулируем что крайний ордер исполнился, но остаток на бирже всё ещё >= 1 уровня
+            ev_edge = ex.simulate_limit_fill_payload(edge_lvl.order_id, realized_pnl=5.0)
+            ex.prices["SOLUSDT"] = edge_lvl.price
+            fsm.on_price_tick("SOLUSDT", edge_lvl.price)
+            await uds.dispatch_raw_event(ev_edge)
+
+            # Позиция полностью ликвидирована, все лимитки сняты, стейт сброшен в IDLE, аналитика записана
+            self.assertEqual(st.lifecycle, PositionLifecycleState.IDLE)
+            self.assertEqual(len(ex.open_orders), 0)
+            self.assertEqual(len(ex.positions), 0)
+            self.assertEqual(analytics.state["cycles_total"], 1)
+            self.assertEqual(analytics.state["exit_reasons"].get("EDGE_REMAINDER_LIQ"), 1)
+
+            # 3. Проверяем рендер TG-дашборда и генерацию matplotlib-графика эквити
+            html_dash = format_analytics_dashboard_html(analytics.state)
+            self.assertIn("MarioGrid Analytics", html_dash)
+            self.assertIn("EDGE_REMAINDER_LIQ", html_dash)
+            html_grids = format_active_grids_html(analytics.state)
+            self.assertIn("SOLUSDT", html_grids)
+            if MATPLOTLIB_AVAILABLE:
+                png_path = generate_equity_curve(analytics)
+                self.assertIsNotNone(png_path)
+                assert png_path is not None
+                self.assertTrue(png_path.exists())
+                self.assertGreater(png_path.stat().st_size, 5000)
+
+    async def test_edge_dust_less_than_one_level_and_stop_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Тест пыли < 1 уровня на краю разгрузки
+            fsm, _, ex, analytics, uds = self._build_stack(Path(td) / "dust")
+            await fsm.handle_markov_signal(self._signal("SOLUSDT", "LONG"), [])
+            st = fsm.states["SOLUSDT"]["LONG"]
+            edge_idx = st.final_unload_edge_index()
+            assert edge_idx is not None
+            edge_lvl = st.levels[edge_idx]
+            assert edge_lvl.order_id is not None
+            # Подгоняем биржевой объём так, чтобы после исполнения edge_lvl осталось 0.3 * single_level_qty (пыль)
+            dust_qty = round((st.single_level_qty or 0.5) * 0.3, 2)
+            ex.set_position("SOLUSDT", "LONG", edge_lvl.order_qty + dust_qty, 100.0)
+            ev_edge = ex.simulate_limit_fill_payload(edge_lvl.order_id, realized_pnl=3.0)
+            await uds.dispatch_raw_event(ev_edge)
+            self.assertEqual(st.lifecycle, PositionLifecycleState.IDLE)
+            self.assertEqual(len(ex.positions), 0)
+            self.assertEqual(analytics.state["exit_reasons"].get("EDGE_DUST_LIQ"), 1)
+
+            # Тест виртуального SL в 0.1s лупе
+            fsm2, _, ex2, an2, _ = self._build_stack(Path(td) / "sl")
+            await fsm2.handle_markov_signal(self._signal("SOLUSDT", "LONG"), [])
+            st2 = fsm2.states["SOLUSDT"]["LONG"]
+            assert st2.stop_loss_price is not None
+            ex2.prices["SOLUSDT"] = st2.stop_loss_price - 0.1
+            fsm2.on_price_tick("SOLUSDT", st2.stop_loss_price - 0.1)
+            triggered = await fsm2.check_stop_losses()
+            self.assertEqual(triggered, 1)
+            self.assertEqual(st2.lifecycle, PositionLifecycleState.IDLE)
+            self.assertEqual(len(ex2.open_orders), 0)
+            self.assertEqual(len(ex2.positions), 0)
+            self.assertEqual(an2.state["exit_reasons"].get("STOP_LOSS"), 1)
+
+    async def test_restart_gap_healing_and_destructive_orphan_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Запускаем бот #1, открываем сетку, затем имитируем офлайн-сработку закупки (дыра на anchor!)
+            fsm1, _, ex, _, _ = self._build_stack(root)
+            await fsm1.handle_markov_signal(self._signal("SOLUSDT", "LONG"), [])
+            st1 = fsm1.states["SOLUSDT"]["LONG"]
+            anchor_idx = st1.cur_grid_index
+            assert anchor_idx is not None
+            buy_lvl = st1.levels[anchor_idx - 1]
+            assert buy_lvl.order_id is not None
+            # Ордер исполнился пока бот был выключен (FSM об этом не узнал)
+            ex.simulate_limit_fill_payload(buy_lvl.order_id)
+            ex.prices["SOLUSDT"] = buy_lvl.price + 0.5  # цена отскочила к старому anchor
+
+            # 2. Рестарт: поднимаем новый экземпляр FSM + Reconciler с того же диска и той же биржей
+            fsm2, recon2, _, _, _ = self._build_stack(root, exchange=ex)
+            fsm2.on_price_tick("SOLUSDT", buy_lvl.price + 0.5)
+            # Заодно подкладываем деструктивную позу без сетки на ADAUSDT SHORT!
+            ex.set_position("ADAUSDT", "SHORT", 50.0, 1.0)
+
+            stats = await recon2.reconcile_all()
+            # Деструктивная поза ADAUSDT SHORT ликвидирована по MARKET (никаких усыновлений!)
+            self.assertEqual(stats["orphans_cleaned"], 1)
+            self.assertNotIn(("ADAUSDT", "SHORT"), ex.positions)
+            self.assertEqual(fsm2.states["ADAUSDT"]["SHORT"].lifecycle, PositionLifecycleState.IDLE)
+
+            # Дыра на SOLUSDT LONG (anchor_idx) вылечена строго на сохранённой цене без пересборки сетки!
+            st2 = fsm2.states["SOLUSDT"]["LONG"]
+            self.assertEqual(st2.cur_grid_index, anchor_idx - 1)
+            self.assertEqual(stats["healed_orders_placed"], 1)
+            self.assertEqual(st2.levels[anchor_idx].order_side, "SELL")
+            self.assertEqual(st2.levels[anchor_idx].status, "OPEN")
+            self.assertAlmostEqual(st2.levels[anchor_idx].price, st1.levels[anchor_idx].price, places=6)
+
+    async def test_external_close_idempotent_analytics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fsm, _, ex, analytics, uds = self._build_stack(Path(td))
+            await fsm.handle_markov_signal(self._signal("SOLUSDT", "LONG"), [])
+            ex.set_position("SOLUSDT", "LONG", 0.0, 0.0)
+            acct_ev = {
+                "e": "ACCOUNT_UPDATE",
+                "E": 1_700_000_020_000,
+                "a": {"P": [{"s": "SOLUSDT", "ps": "LONG", "pa": "0", "ep": "0"}]},
+            }
+            # Отправляем событие дважды -> аналитика обязана записать ровно 1 цикл!
+            await uds.dispatch_raw_event(acct_ev)
+            await uds.dispatch_raw_event(acct_ev)
+            self.assertEqual(fsm.states["SOLUSDT"]["LONG"].lifecycle, PositionLifecycleState.IDLE)
+            self.assertEqual(len(ex.open_orders), 0)
+            self.assertEqual(analytics.state["cycles_total"], 1)
+            self.assertEqual(analytics.state["exit_reasons"].get("EXTERNAL_CLOSE"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
