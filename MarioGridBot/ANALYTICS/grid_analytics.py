@@ -1,94 +1,68 @@
 # Path: MarioGridBot/ANALYTICS/grid_analytics.py
-# Role: Минималистичная идемпотентная аналитика сеточных циклов (JSON + CSV, дедупликация по cycle_id, трекинг эквити)
+# Role: Чистая расчётная аналитика циклов сетки (WR, PF, MaxDD, идемпотентность по cycle_id; I/O делегирован AnalyticsStorePort)
 
 from __future__ import annotations
 
-import csv
-import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from MarioGridBot.ANALYTICS.equity_trajectory import EquitySnapshotStore
 from MarioGridBot.CORE.models import CycleRecord, GridPositionState
-from MarioGridBot.CORE.runtime_state_store import atomic_write_json
+from MarioGridBot.CORE.ports import AnalyticsStorePort
 
 
 class GridAnalyticsManager:
     """
-    Хранит только необходимый минимум аналитики для отчёта и графика эквити:
-    - ANALYTICS/STATS/analytics_<slot_id>.json
-    - ANALYTICS/LEDGERS/cycles_ledger_<slot_id>.csv
-    - ANALYTICS/STATS/equity_snapshots_cache.json
-    Гарантирует идемпотентную запись циклов через recorded_cycle_ids.
+    Чистый расчётный менеджер аналитики (0 прямого json/csv I/O — хранение делегировано AnalyticsStorePort):
+    - идемпотентная фиксация циклов по cycle_id;
+    - расчёт WR, PF, ROI, Peak/Min Equity, MaxDD и пер-монетной статистики.
     """
-
-    _CSV_HEADER = [
-        "CycleID", "OpenUTC", "CloseUTC", "Symbol", "Side", "GridMode", "ZoneMode",
-        "EntryPrice", "ExitPrice", "BudgetUSD", "GridFills",
-        "GrossPnLUSD", "FeesUSD", "FundingUSD", "NetPnLUSD", "ExitReason", "EquityUSD",
-    ]
 
     def __init__(
         self,
         slot_id: str,
         strategy_id: str,
         start_balance_usd: float,
-        storage_dir: Path,
         symbols: Sequence[str],
-        snapshot_interval_sec: int,
-        snapshot_retention_days: float,
+        store: AnalyticsStorePort,
         extrema_flush_sec: float,
     ):
         self.slot_id = str(slot_id)
         self.strategy_id = str(strategy_id)
         self.start_balance_usd = float(start_balance_usd)
-        self.storage_dir = Path(storage_dir)
-        self.stats_dir = self.storage_dir / "STATS"
-        self.ledgers_dir = self.storage_dir / "LEDGERS"
-        self.images_dir = self.storage_dir / "images"
-        self.stats_dir.mkdir(parents=True, exist_ok=True)
-        self.ledgers_dir.mkdir(parents=True, exist_ok=True)
-        self.images_dir.mkdir(parents=True, exist_ok=True)
-
-        self.json_path = self.stats_dir / f"analytics_{self.slot_id}.json"
-        self.ledger_path = self.ledgers_dir / f"cycles_ledger_{self.slot_id}.csv"
-        self.snapshot_store = EquitySnapshotStore(
-            self.stats_dir / "equity_snapshots_cache.json",
-            interval_sec=snapshot_interval_sec,
-            retention_days=snapshot_retention_days,
-        )
+        self.store = store
         self.extrema_flush_sec = float(extrema_flush_sec)
         self._last_extrema_flush_mono: float = 0.0
-        self.state: Dict[str, Any] = self._load_or_init(list(symbols))
+        self._state: Dict[str, Any] = self._load_or_init(list(symbols))
+
+    @property
+    def state(self) -> Dict[str, Any]:
+        return self._state
+
+    @property
+    def ledger_path(self) -> Path:
+        return self.store.ledger_path
+
+    @property
+    def images_dir(self) -> Path:
+        return self.store.images_dir
 
     @staticmethod
     def _empty_coin() -> Dict[str, Any]:
-        return {
-            "cycles": 0,
-            "wins": 0,
-            "grid_fills": 0,
-            "net_pnl_usd": 0.0,
-            "fees_usd": 0.0,
-            "sl_count": 0,
-        }
+        return {"cycles": 0, "wins": 0, "grid_fills": 0, "net_pnl_usd": 0.0, "fees_usd": 0.0, "sl_count": 0}
 
     def _load_or_init(self, symbols: List[str]) -> Dict[str, Any]:
         now_ms = int(time.time() * 1000)
-        if self.json_path.exists():
-            try:
-                loaded = json.loads(self.json_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and "start_balance_usd" in loaded:
-                    loaded.setdefault("recorded_cycle_ids", [])
-                    loaded.setdefault("active_grids_detail", [])
-                    loaded.setdefault("exit_reasons", {})
-                    loaded.setdefault("per_coin", {})
-                    for sym in symbols:
-                        loaded["per_coin"].setdefault(sym.upper(), self._empty_coin())
-                    return loaded
-            except Exception:
-                pass
+        loaded = self.store.load_state()
+        if isinstance(loaded, dict) and "start_balance_usd" in loaded:
+            loaded.setdefault("recorded_cycle_ids", [])
+            loaded.setdefault("active_grids_detail", [])
+            loaded.setdefault("exit_reasons", {})
+            loaded.setdefault("per_coin", {})
+            for sym in symbols:
+                loaded["per_coin"].setdefault(sym.upper(), self._empty_coin())
+            return loaded
         return {
             "slot_id": self.slot_id,
             "strategy_id": self.strategy_id,
@@ -124,14 +98,13 @@ class GridAnalyticsManager:
         }
 
     def has_cycle(self, cycle_id: str) -> bool:
-        return str(cycle_id) in set(self.state["recorded_cycle_ids"])
+        return str(cycle_id) in set(self._state["recorded_cycle_ids"])
 
     def record_completed_cycle(self, record: CycleRecord, current_equity_usd: float) -> bool:
-        """Идемпотентно фиксирует завершённый цикл сетки (повторный cycle_id возвращает False)."""
         if self.has_cycle(record.cycle_id):
             return False
 
-        st = self.state
+        st = self._state
         recorded_ids: List[str] = st["recorded_cycle_ids"]
         recorded_ids.append(record.cycle_id)
         if len(recorded_ids) > 2000:
@@ -151,8 +124,7 @@ class GridAnalyticsManager:
             st["gross_losses_usd"] = round(float(st["gross_losses_usd"]) + abs(record.net_pnl_usd), 4)
 
         st["winrate_pct"] = round((st["winning_cycles"] / st["cycles_total"]) * 100.0, 2)
-        gl = float(st["gross_losses_usd"])
-        gw = float(st["gross_wins_usd"])
+        gl, gw = float(st["gross_losses_usd"]), float(st["gross_wins_usd"])
         st["profit_factor"] = round(gw / gl, 2) if gl > 0.0 else (999.0 if gw > 0.0 else 0.0)
 
         ex = st["exit_reasons"]
@@ -169,8 +141,8 @@ class GridAnalyticsManager:
             coin["sl_count"] += 1
 
         self._update_equity_extrema(current_equity_usd, now_ms=record.closed_ts_ms)
-        self.snapshot_store.record_snapshot(self.slot_id, current_equity_usd, now_ms=record.closed_ts_ms, force=True)
-        self._append_csv_row(record, current_equity_usd)
+        self.store.record_equity_snapshot(self.slot_id, current_equity_usd, now_ms=record.closed_ts_ms, force=True)
+        self.store.append_cycle_row(record, current_equity_usd)
         self.flush()
         return True
 
@@ -180,10 +152,8 @@ class GridAnalyticsManager:
         last_prices: Dict[str, float],
         current_equity_usd: float,
     ) -> None:
-        st = self.state
-        longs = 0
-        shorts = 0
-        total_unr = 0.0
+        st = self._state
+        longs, shorts, total_unr = 0, 0, 0.0
         details: List[Dict[str, Any]] = []
 
         for gs in active_states:
@@ -200,7 +170,6 @@ class GridAnalyticsManager:
                     else (gs.avg_entry_price - px) * gs.position_qty
                 )
             total_unr += unr
-            open_lim = sum(1 for lvl in gs.levels if lvl.status == "OPEN")
             details.append(
                 {
                     "symbol": gs.symbol,
@@ -215,7 +184,7 @@ class GridAnalyticsManager:
                     "stop_loss_price": gs.stop_loss_price,
                     "cur_grid_index": gs.cur_grid_index,
                     "total_levels": len(gs.levels),
-                    "open_limits": open_lim,
+                    "open_limits": sum(1 for lvl in gs.levels if lvl.status == "OPEN"),
                     "grid_fills_count": gs.grid_fills_count,
                     "unrealized_pnl_usd": round(unr, 4),
                     "grid_mode": gs.grid_mode,
@@ -232,18 +201,18 @@ class GridAnalyticsManager:
     def on_live_tick(self, current_equity_usd: float, has_active_grids: bool) -> None:
         now_ms = int(time.time() * 1000)
         if has_active_grids:
-            prev_peak = float(self.state["peak_equity_usd"])
-            prev_min = float(self.state["min_equity_usd"])
+            prev_peak = float(self._state["peak_equity_usd"])
+            prev_min = float(self._state["min_equity_usd"])
             self._update_equity_extrema(current_equity_usd, now_ms=now_ms)
-            if float(self.state["peak_equity_usd"]) > prev_peak or float(self.state["min_equity_usd"]) < prev_min:
+            if float(self._state["peak_equity_usd"]) > prev_peak or float(self._state["min_equity_usd"]) < prev_min:
                 now_m = time.monotonic()
                 if (now_m - self._last_extrema_flush_mono) >= self.extrema_flush_sec:
                     self._last_extrema_flush_mono = now_m
                     self.flush()
-        self.snapshot_store.record_snapshot(self.slot_id, current_equity_usd, now_ms=now_ms, force=False)
+        self.store.record_equity_snapshot(self.slot_id, current_equity_usd, now_ms=now_ms, force=False)
 
     def _update_equity_extrema(self, current_equity_usd: float, now_ms: Optional[int] = None) -> None:
-        st = self.state
+        st = self._state
         ts = int(now_ms if now_ms is not None else time.time() * 1000)
         eq = max(0.0, float(current_equity_usd))
         st["current_equity_usd"] = round(eq, 4)
@@ -267,40 +236,22 @@ class GridAnalyticsManager:
             st["max_drawdown_pct"] = round(dd_pct, 2)
         st["updated_ts_ms"] = ts
 
-    def read_ledger_equity_points(self) -> List[Tuple[int, float]]:
-        if not self.ledger_path.exists():
-            return []
-        pts: List[Tuple[int, float]] = []
-        try:
-            with self.ledger_path.open("r", encoding="utf-8", newline="") as fh:
-                reader = csv.DictReader(fh, delimiter=";")
-                for r in reader:
-                    c_str = (r.get("CloseUTC") or "").strip()
-                    eq_s = (r.get("EquityUSD") or "").strip()
-                    if not c_str or not eq_s:
-                        continue
-                    dt = datetime.strptime(c_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                    pts.append((int(dt.timestamp() * 1000), float(eq_s)))
-        except Exception:
-            return []
-        return sorted(pts, key=lambda x: x[0])
-
-    def _append_csv_row(self, rec: CycleRecord, equity_after: float) -> None:
-        is_new = not self.ledger_path.exists()
-        o_str = datetime.fromtimestamp(rec.opened_ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        c_str = datetime.fromtimestamp(rec.closed_ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        with self.ledger_path.open("a", newline="", encoding="utf-8") as fh:
-            w = csv.writer(fh, delimiter=";")
-            if is_new:
-                w.writerow(self._CSV_HEADER)
-            w.writerow(
-                [
-                    rec.cycle_id, o_str, c_str, rec.symbol, rec.side, rec.grid_mode, rec.zone_ratio_mode,
-                    round(rec.entry_price, 6), round(rec.exit_price, 6), round(rec.allocated_notional_usd, 2),
-                    int(rec.grid_fills_count), round(rec.gross_pnl_usd, 4), round(rec.fees_usd, 4),
-                    round(rec.funding_usd, 4), round(rec.net_pnl_usd, 4), rec.exit_reason, round(equity_after, 4),
-                ]
-            )
+    def extract_equity_series(self) -> Tuple[List[datetime], List[float]]:
+        st = self._state
+        start_b = float(st["start_balance_usd"])
+        cur_eq = float(st["current_equity_usd"])
+        peak_eq = max(float(st["peak_equity_usd"]), cur_eq, start_b)
+        ledger_pts = self.store.read_ledger_equity_points()
+        peak_ts = st.get("peak_equity_ts_ms")
+        if peak_ts is not None and peak_eq > start_b + 1e-4:
+            ledger_pts.append((int(peak_ts), round(peak_eq, 4)))
+        return self.store.extract_equity_series(
+            scope_id=self.slot_id,
+            start_balance=start_b,
+            current_equity=cur_eq,
+            start_ts_ms=st.get("started_ts_ms"),
+            ledger_points=ledger_pts,
+        )
 
     def flush(self) -> None:
-        atomic_write_json(self.json_path, self.state)
+        self.store.save_state(self._state)

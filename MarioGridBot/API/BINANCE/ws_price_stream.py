@@ -9,22 +9,13 @@ import json
 import random
 import socket
 import time
-from dataclasses import dataclass
 from typing import Awaitable, Callable, Dict, Iterable, List, Optional
 
 import aiohttp
 
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.config_loader import WsPriceStreamConfig
-
-
-@dataclass(frozen=True, slots=True)
-class PriceTick:
-    """Единый тик живой рыночной цены Binance Futures."""
-
-    symbol: str
-    price: float
-    event_time_ms: int
+from MarioGridBot.CORE.events import PriceTick
 
 
 class BinanceHotPriceStream:

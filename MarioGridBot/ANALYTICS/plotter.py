@@ -45,18 +45,7 @@ def generate_equity_curve(
     winrate_pct = float(st["winrate_pct"])
     grid_fills = int(st["grid_fills_total"])
 
-    ledger_pts = analytics.read_ledger_equity_points()
-    peak_ts = st.get("peak_equity_ts_ms")
-    if peak_ts is not None and peak_eq > start_b + 1e-4:
-        ledger_pts.append((int(peak_ts), round(peak_eq, 4)))
-
-    times, balances = analytics.snapshot_store.extract_series(
-        scope_id=analytics.slot_id,
-        start_balance=start_b,
-        current_equity=cur_eq,
-        start_ts_ms=st.get("started_ts_ms"),
-        ledger_points=ledger_pts,
-    )
+    times, balances = analytics.extract_equity_series()
 
     series_max_idx = max(range(len(balances)), key=lambda i: balances[i])
     ath_val = max(peak_eq, balances[series_max_idx])

@@ -18,6 +18,7 @@ from MarioGridBot.ANALYTICS.plotter import MATPLOTLIB_AVAILABLE, generate_equity
 from MarioGridBot.API.BINANCE.order_validator import APIResponse
 from MarioGridBot.API.BINANCE.user_data_stream import BinanceUserDataStream
 from MarioGridBot.CORE.config_loader import StrictConfigLoader, UserDataStreamConfig
+from MarioGridBot.CORE.events import DomainEvent, GridClosedEvent, GridOpenedEvent, OrphanCleanedEvent
 from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
 from MarioGridBot.CORE.FSM.reconciler import ExchangeReconciler
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
@@ -25,8 +26,10 @@ from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
 from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
 from MarioGridBot.CORE.models import Candle, MarkovSignalEvent, PositionLifecycleState, SideType
-from MarioGridBot.CORE.runtime_state_store import RuntimeStateStore
 from MarioGridBot.CORE.spec_manager import SpecManager
+from MarioGridBot.STORAGE.analytics_store import JsonCsvAnalyticsStore
+from MarioGridBot.STORAGE.runtime_store import RuntimeStateStore
+from MarioGridBot.TG.alert_formatter import format_domain_event_html
 
 
 BOT_DIR = Path(__file__).resolve().parent.parent
@@ -214,19 +217,24 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
         )
         ex = exchange or MockBinanceExchange()
         store = RuntimeStateStore(tmp_dir / "runtime")
+        an_store = JsonCsvAnalyticsStore(
+            slot_id=passport.slot_id,
+            storage_dir=tmp_dir / "analytics",
+            snapshot_interval_sec=300,
+            snapshot_retention_days=30.0,
+        )
         analytics = GridAnalyticsManager(
             slot_id=passport.slot_id,
             strategy_id=passport.strategy_id,
             start_balance_usd=1000.0,
-            storage_dir=tmp_dir / "analytics",
             symbols=passport.symbols,
-            snapshot_interval_sec=300,
-            snapshot_retention_days=30.0,
+            store=an_store,
             extrema_flush_sec=0.0,
         )
+        self.emitted_events: List[DomainEvent] = []
         fsm = PositionLifecycleFSM(
             passport=passport,
-            client=ex,
+            broker=ex,
             spec_manager=specs,
             runtime_store=store,
             zone_resolver=ZoneRatioResolverFactory.create(passport.zone_ratio),
@@ -236,6 +244,7 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
             analytics=analytics,
             qty_zero_epsilon=1e-8,
             taker_fee_rate=0.0005,
+            on_event=self.emitted_events.append,
         )
         fsm.set_trading_enabled(True)
         fsm.on_price_tick("SOLUSDT", 100.0)
@@ -324,7 +333,14 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(analytics.state["cycles_total"], 1)
             self.assertEqual(analytics.state["exit_reasons"].get("EDGE_REMAINDER_LIQ"), 1)
 
-            # 3. Проверяем рендер TG-дашборда и генерацию matplotlib-графика эквити
+            # 3. Проверяем доменные события, рендер алертов в TG/alert_formatter, дашборд и matplotlib-график
+            self.assertTrue(any(isinstance(e, GridOpenedEvent) for e in self.emitted_events))
+            self.assertTrue(any(isinstance(e, GridClosedEvent) for e in self.emitted_events))
+            for ev in self.emitted_events:
+                rendered = format_domain_event_html(ev)
+                self.assertIsNotNone(rendered)
+                assert rendered is not None
+                self.assertIn("SOLUSDT", rendered)
             html_dash = format_analytics_dashboard_html(analytics.state)
             self.assertIn("MarioGrid Analytics", html_dash)
             self.assertIn("EDGE_REMAINDER_LIQ", html_dash)

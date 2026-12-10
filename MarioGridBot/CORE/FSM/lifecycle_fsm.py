@@ -1,16 +1,22 @@
 # Path: MarioGridBot/CORE/FSM/lifecycle_fsm.py
-# Role: Машина состояний входа, стримовых событий ORDER_TRADE_UPDATE/ACCOUNT_UPDATE и тикового SL-контроля
+# Role: Чистая машина состояний жизненного цикла позиции (0 импортов API/TG/STORAGE, только CORE/ports и доменные события)
 
 from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
-from MarioGridBot.API.BINANCE.income_collector import IncomeCollector
-from MarioGridBot.API.BINANCE.user_data_stream import OrderTradeUpdateEvent, PositionUpdateEvent
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.config_loader import StrategyPassport
+from MarioGridBot.CORE.events import (
+    DomainEvent,
+    GridClosedEvent,
+    GridOpenedEvent,
+    OrderTradeUpdateEvent,
+    OrphanCleanedEvent,
+    PositionUpdateEvent,
+)
 from MarioGridBot.CORE.FSM.cycle_finalizer import CycleFinalizer
 from MarioGridBot.CORE.FSM.grid_order_executor import GridOrderExecutor
 from MarioGridBot.CORE.GRID.grid_builder import BaseGridBuilder, GridBlueprint
@@ -19,55 +25,62 @@ from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
 from MarioGridBot.CORE.GRID.zone_ratio_resolver import BaseZoneRatioResolver
 from MarioGridBot.CORE.models import (
     Candle,
+    CycleRecord,
     ExitReasonType,
     GridLevelState,
     GridPositionState,
     MarkovSignalEvent,
+    OrderSideType,
     PositionLifecycleState,
     SideType,
 )
-from MarioGridBot.CORE.runtime_state_store import RuntimeStateStore
+from MarioGridBot.CORE.ports import (
+    AnalyticsPort,
+    DomainEventSink,
+    ExchangeBrokerPort,
+    IncomeCollectorPort,
+    RuntimeStateStorePort,
+)
 from MarioGridBot.CORE.spec_manager import SpecManager
 
 
 class PositionLifecycleFSM:
     """
-    Центральная машина состояний позиций для одного слота стратегии:
-    - идемпотентный вход (дубль по той же стороне скипается, hedge_mode управляет встречной стороной);
-    - max_open_grids считает активные стороны (сетки);
-    - обработка ORDER_TRADE_UPDATE / ACCOUNT_UPDATE из UserDataStream и виртуального SL в 0.1s лупе;
-    - закрытие, ликвидация и финализация делегированы CycleFinalizer (SRP).
+    Чистая доменная машина состояний для одного слота (строго 3-слойная изоляция):
+    - зависит исключительно от портов из CORE/ports.py (0 прямых импортов API/STORAGE/TG);
+    - не формирует HTML — эмитит типизированные доменные события через DomainEventSink;
+    - обеспечивает идемпотентность входов, hedge_mode, max_open_grids по сторонам и лечение Ping-Pong сетки.
     """
 
     def __init__(
         self,
         passport: StrategyPassport,
-        client: Any,
+        broker: ExchangeBrokerPort,
         spec_manager: SpecManager,
-        runtime_store: RuntimeStateStore,
+        runtime_store: RuntimeStateStorePort,
         zone_resolver: BaseZoneRatioResolver,
         grid_builder: BaseGridBuilder,
         grid_validator: GridValidator,
         topology_healer: GridTopologyHealer,
-        analytics: Any,
+        analytics: Optional[AnalyticsPort],
         qty_zero_epsilon: float,
         taker_fee_rate: float,
-        income_collector: Optional[IncomeCollector] = None,
-        on_alert: Optional[Callable[[str], None]] = None,
+        income_collector: Optional[IncomeCollectorPort] = None,
+        on_event: Optional[DomainEventSink] = None,
     ):
         self.passport = passport
-        self.client = client
+        self.broker = broker
         self.spec_manager = spec_manager
         self.runtime_store = runtime_store
         self.zone_resolver = zone_resolver
         self.grid_builder = grid_builder
         self.grid_validator = grid_validator
         self.healer = topology_healer
-        self.executor = GridOrderExecutor(client)
+        self.executor = GridOrderExecutor(broker)
         self.analytics = analytics
         self.qty_zero_epsilon = float(qty_zero_epsilon)
         self.taker_fee_rate = float(taker_fee_rate)
-        self.on_alert = on_alert
+        self.on_event = on_event
         self.logger = UnifiedLogger(f"LifecycleFSM[{passport.slot_id}]")
 
         self.trading_enabled: bool = False
@@ -79,9 +92,18 @@ class PositionLifecycleFSM:
         self.realized_balance_usd: float = float(meta["realized_balance_usd"])
         self.last_prices: Dict[str, float] = {}
         self._symbol_locks: Dict[str, asyncio.Lock] = {s: asyncio.Lock() for s in passport.symbols}
-        self.finalizer = CycleFinalizer(self, income_collector or IncomeCollector())
+        self._finalized_cycle_ids: set[str] = set()
+        self.finalizer = CycleFinalizer(
+            slot_id=passport.slot_id,
+            broker=broker,
+            income_collector=income_collector,
+            qty_zero_epsilon=qty_zero_epsilon,
+            taker_fee_rate=taker_fee_rate,
+            default_grid_mode=passport.grid.mode,
+            default_zone_mode=passport.zone_ratio.mode,
+        )
 
-    def get_symbol_lock(self, symbol: str) -> asyncio.Lock:
+    def _lock(self, symbol: str) -> asyncio.Lock:
         sym = symbol.upper().strip()
         if sym not in self._symbol_locks:
             self._symbol_locks[sym] = asyncio.Lock()
@@ -95,13 +117,9 @@ class PositionLifecycleFSM:
             self.last_prices[symbol.upper().strip()] = float(price)
 
     def count_active_grids(self) -> int:
-        """Считает количество активных сеток (сторон: LONG + SHORT по одной монете = 2 сетки)."""
-        cnt = 0
-        for pair in self.states.values():
-            for st in pair.values():
-                if st.lifecycle != PositionLifecycleState.IDLE:
-                    cnt += 1
-        return cnt
+        return sum(
+            1 for pair in self.states.values() for st in pair.values() if st.lifecycle != PositionLifecycleState.IDLE
+        )
 
     def get_active_states(self) -> List[GridPositionState]:
         out: List[GridPositionState] = []
@@ -121,16 +139,17 @@ class PositionLifecycleFSM:
             for st in pair.values():
                 if not st.in_position or st.position_qty <= self.qty_zero_epsilon or st.avg_entry_price is None:
                     continue
-                if st.side == "LONG":
-                    total += (px - st.avg_entry_price) * st.position_qty
-                else:
-                    total += (st.avg_entry_price - px) * st.position_qty
+                total += (
+                    (px - st.avg_entry_price) * st.position_qty
+                    if st.side == "LONG"
+                    else (st.avg_entry_price - px) * st.position_qty
+                )
         return total
 
     def get_equity_usd(self) -> float:
         return max(0.0, self.realized_balance_usd + self.calc_unrealized_pnl_usd())
 
-    def persist_symbol(self, symbol: str) -> None:
+    def _persist(self, symbol: str) -> None:
         sym = symbol.upper().strip()
         now_ms = int(time.time() * 1000)
         for st in self.states[sym].values():
@@ -138,19 +157,47 @@ class PositionLifecycleFSM:
         self.runtime_store.save_symbol_states(self.passport.slot_id, sym, self.states[sym])
         self.runtime_store.save_slot_meta(self.passport.slot_id, self.start_balance_usd, self.realized_balance_usd)
 
-    def emit_alert(self, html_text: str) -> None:
-        if self.on_alert is not None:
+    def _emit_event(self, event: DomainEvent) -> None:
+        if self.on_event is not None:
             try:
-                self.on_alert(html_text)
+                self.on_event(event)
             except Exception as exc:
-                self.logger.warning(f"Alert dispatch error: {exc}")
+                self.logger.warning(f"Domain event sink error: {exc}")
 
-    async def handle_markov_signal(
-        self,
-        signal: MarkovSignalEvent,
-        recent_candles: Sequence[Candle],
-    ) -> bool:
-        """Открывает сетку по сигналу Маркова (LONG/SHORT): гейты -> чертёж -> валидация -> MARKET -> лимитки."""
+    def _commit_finalized_record_locked(self, state: GridPositionState, record: CycleRecord) -> None:
+        """Атомарный сброс состояния, идемпотентный учёт баланса/аналитики и эмиссия GridClosedEvent."""
+        sym = state.symbol
+        state.lifecycle = PositionLifecycleState.FINALIZING
+        state.reset_to_default(now_ts_ms=record.closed_ts_ms)
+
+        already = record.cycle_id in self._finalized_cycle_ids or (
+            self.analytics is not None and self.analytics.has_cycle(record.cycle_id)
+        )
+        recorded = False
+        if not already:
+            self._finalized_cycle_ids.add(record.cycle_id)
+            self.realized_balance_usd += record.net_pnl_usd
+            eq_after = self.get_equity_usd()
+            if self.analytics is not None:
+                recorded = bool(self.analytics.record_completed_cycle(record, current_equity_usd=eq_after))
+            else:
+                recorded = True
+        else:
+            eq_after = self.get_equity_usd()
+
+        self._persist(sym)
+        if self.analytics is not None:
+            self.analytics.update_active_grids(self.get_active_states(), self.last_prices, eq_after)
+            self.analytics.flush()
+
+        self.logger.info(
+            f"[{sym}][{record.side}] CYCLE CLOSED ({record.exit_reason}) | fills={record.grid_fills_count} "
+            f"net=${record.net_pnl_usd:+.2f} | {record.exit_detail}"
+        )
+        if recorded:
+            self._emit_event(GridClosedEvent(slot_id=self.passport.slot_id, record=record, equity_after_usd=eq_after))
+
+    async def handle_markov_signal(self, signal: MarkovSignalEvent, recent_candles: Sequence[Candle]) -> bool:
         if not self.trading_enabled:
             return False
         sym = signal.symbol.upper().strip()
@@ -158,7 +205,7 @@ class PositionLifecycleFSM:
         if sym not in self.states:
             return False
 
-        async with self.get_symbol_lock(sym):
+        async with self._lock(sym):
             state = self.states[sym][side]
             opp_side: SideType = "SHORT" if side == "LONG" else "LONG"
             opp_state = self.states[sym][opp_side]
@@ -166,15 +213,11 @@ class PositionLifecycleFSM:
             if not state.can_accept_entry():
                 self.logger.info(f"[{sym}][{side}] SKIP duplicate signal: lifecycle={state.lifecycle.value}")
                 return False
-
             if not self.passport.hedge_mode and opp_state.lifecycle != PositionLifecycleState.IDLE:
-                self.logger.info(
-                    f"[{sym}][{side}] SKIP opposite signal: hedge_mode=false and {opp_side}={opp_state.lifecycle.value}"
-                )
+                self.logger.info(f"[{sym}][{side}] SKIP opposite signal: hedge_mode=false")
                 return False
-
             if self.count_active_grids() >= self.passport.max_open_grids:
-                self.logger.info(f"[{sym}][{side}] SKIP signal: max_open_grids={self.passport.max_open_grids} reached")
+                self.logger.info(f"[{sym}][{side}] SKIP signal: max_open_grids={self.passport.max_open_grids}")
                 return False
 
             ref_px = self.last_prices.get(sym, signal.ref_price)
@@ -183,18 +226,10 @@ class PositionLifecycleFSM:
 
             zr = self.zone_resolver.resolve(side, ref_px, signal, recent_candles)
             bp: Optional[GridBlueprint] = self.grid_builder.build(
-                symbol=sym,
-                side=side,
-                entry_price=ref_px,
-                unload_zone_ratio=zr.unload_zone_ratio,
-                zone_ratio_mode=zr.mode,
-                equity_usd=self.get_equity_usd(),
-                confidence_multiplier=signal.confidence_multiplier,
+                sym, side, ref_px, zr.unload_zone_ratio, zr.mode, self.get_equity_usd(), signal.confidence_multiplier
             )
             if bp is None:
-                self.logger.warning(f"[{sym}][{side}] GridBuilder returned None @ {ref_px}")
                 return False
-
             val_res = self.grid_validator.validate(bp)
             if not val_res.ok:
                 self.logger.warning(f"[{sym}][{side}] Grid validation rejected: {'; '.join(val_res.errors)}")
@@ -205,33 +240,20 @@ class PositionLifecycleFSM:
             state.pending_entry = True
             state.cycle_id = f"{sym}_{side}_{now_ms}"
             state.opened_ts_ms = now_ms
-            self.persist_symbol(sym)
+            self._persist(sym)
 
-            entry_order_side = "BUY" if side == "LONG" else "SELL"
-            res = await self.client.make_order(
-                symbol=sym,
-                qty=bp.initial_entry_qty,
-                side=entry_order_side,
-                position_side=side,
-                order_type="MARKET",
-            )
+            entry_order_side: OrderSideType = "BUY" if side == "LONG" else "SELL"
+            res = await self.broker.make_order(sym, bp.initial_entry_qty, entry_order_side, side, order_type="MARKET")
             if not res.success or not isinstance(res.data, dict):
                 self.logger.error(f"[{sym}][{side}] Initial MARKET entry failed: {res.error_msg}")
                 state.reset_to_default(now_ts_ms=int(time.time() * 1000))
-                self.persist_symbol(sym)
+                self._persist(sym)
                 return False
 
             fill_qty = float(res.data.get("executedQty") or bp.initial_entry_qty)
             fill_px = float(res.data.get("avgPrice") or ref_px) or ref_px
-
             final_bp = self.grid_builder.build(
-                symbol=sym,
-                side=side,
-                entry_price=fill_px,
-                unload_zone_ratio=zr.unload_zone_ratio,
-                zone_ratio_mode=zr.mode,
-                equity_usd=self.get_equity_usd(),
-                confidence_multiplier=signal.confidence_multiplier,
+                sym, side, fill_px, zr.unload_zone_ratio, zr.mode, self.get_equity_usd(), signal.confidence_multiplier
             )
             active_bp = final_bp if (final_bp is not None and self.grid_validator.validate(final_bp).ok) else bp
 
@@ -254,36 +276,43 @@ class PositionLifecycleFSM:
             state.single_level_qty = active_bp.single_level_qty
             state.levels = list(active_bp.levels)
             state.accrued_fees_usd += (fill_qty * fill_px) * self.taker_fee_rate
-            self.persist_symbol(sym)
+            self._persist(sym)
 
             placed = await self.executor.place_initial_grid(state)
             state.lifecycle = PositionLifecycleState.ACTIVE
-            self.persist_symbol(sym)
+            self._persist(sym)
 
             if self.analytics is not None:
                 self.analytics.update_active_grids(self.get_active_states(), self.last_prices, self.get_equity_usd())
                 self.analytics.flush()
 
-            self.logger.info(
-                f"[{sym}][{side}] GRID OPENED | entry={fill_px:.6g} qty={fill_qty} "
-                f"range=[{state.lower_price:.6g}..{state.upper_price:.6g}] SL={state.stop_loss_price:.6g} "
-                f"slider={state.cur_grid_index}/{len(state.levels) - 1} placed={placed}"
-            )
-            self.emit_alert(
-                f"🕸 <b>GRID OPEN {sym} {side}</b> (<code>{state.grid_mode}</code> | <code>{state.zone_ratio_mode}</code>)\n"
-                f"ТВХ: <code>{fill_px:.6g}</code> | Qty: <code>{fill_qty}</code> | Бюджет: <code>${active_bp.allocated_notional_usd:.2f}</code>\n"
-                f"Сетка: <code>{state.lower_price:.6g} .. {state.upper_price:.6g}</code> | SL: <code>{state.stop_loss_price:.6g}</code>\n"
-                f"Ползунок: <code>L{state.cur_grid_index}</code> / <code>{len(state.levels) - 1}</code> | Лимиток: <code>{placed}</code>"
+            self._emit_event(
+                GridOpenedEvent(
+                    slot_id=self.passport.slot_id,
+                    symbol=sym,
+                    side=side,
+                    grid_mode=active_bp.grid_mode,
+                    zone_ratio_mode=active_bp.zone_ratio_mode,
+                    entry_price=fill_px,
+                    entry_qty=fill_qty,
+                    allocated_notional_usd=active_bp.allocated_notional_usd,
+                    lower_price=active_bp.lower_price,
+                    upper_price=active_bp.upper_price,
+                    stop_loss_price=active_bp.stop_loss_price,
+                    cur_grid_index=active_bp.anchor_index,
+                    total_levels=len(state.levels),
+                    placed_limits_count=placed,
+                )
             )
             return True
 
-    def _find_level_for_order(self, state: GridPositionState, ev: OrderTradeUpdateEvent) -> Optional[GridLevelState]:
+    def _find_level(self, state: GridPositionState, ev: OrderTradeUpdateEvent) -> Optional[GridLevelState]:
         for lvl in state.levels:
             if lvl.order_id is not None and lvl.order_id == ev.order_id:
                 return lvl
         if ev.client_order_id:
             for lvl in state.levels:
-                if lvl.client_order_id and lvl.client_order_id == ev.client_order_id:
+                if lvl.client_order_id == ev.client_order_id:
                     return lvl
         if ev.price > 0.0:
             for lvl in state.levels:
@@ -292,18 +321,14 @@ class PositionLifecycleFSM:
         return None
 
     async def on_order_trade_update(self, event: OrderTradeUpdateEvent) -> None:
-        """Реакция на исполнение лимитки из UserDataStream: сдвиг ползунка и лечение дыры Ping-Pong сетки."""
-        sym = event.symbol
-        side = event.position_side
+        sym, side = event.symbol, event.position_side
         if sym not in self.states:
             return
-
-        async with self.get_symbol_lock(sym):
+        async with self._lock(sym):
             state = self.states[sym][side]
             if state.lifecycle != PositionLifecycleState.ACTIVE or not state.has_saved_grid():
                 return
-
-            level = self._find_level_for_order(state, event)
+            level = self._find_level(state, event)
             if level is None:
                 return
 
@@ -311,12 +336,10 @@ class PositionLifecycleFSM:
                 if level.order_id == event.order_id:
                     level.order_id = None
                     level.status = "CANCELED"
-                    self.persist_symbol(sym)
+                    self._persist(sym)
                 return
-
             if event.status != "FILLED":
                 return
-
             if level.status == "FILLED" and level.order_id is None and state.cur_grid_index == level.index:
                 return
 
@@ -334,80 +357,69 @@ class PositionLifecycleFSM:
             if event.commission_asset in ("USDT", "BUSD", "USDC", ""):
                 state.accrued_fees_usd += abs(event.commission_amount)
 
-            is_opening_fill = (side == "LONG" and event.order_side == "BUY") or (
+            is_open_fill = (side == "LONG" and event.order_side == "BUY") or (
                 side == "SHORT" and event.order_side == "SELL"
             )
-            if is_opening_fill:
-                state.position_qty = self.spec_manager.round_qty(sym, state.position_qty + exec_qty)
-            else:
-                state.position_qty = max(0.0, state.position_qty - exec_qty)
-
-            self.persist_symbol(sym)
-            self.logger.info(
-                f"[{sym}][{side}] LIMIT FILLED L{level.index} ({event.order_side}) "
-                f"qty={exec_qty} @ {fill_px:.6g} | pos_qty={state.position_qty:.6g}"
+            state.position_qty = (
+                self.spec_manager.round_qty(sym, state.position_qty + exec_qty)
+                if is_open_fill
+                else max(0.0, state.position_qty - exec_qty)
             )
+            self._persist(sym)
 
             if level.index == state.final_unload_edge_index():
-                await self.finalizer.complete_at_unload_edge_locked(state, exit_price=fill_px)
+                state.lifecycle = PositionLifecycleState.CLOSING
+                state.is_closing = True
+                self._persist(sym)
+                rec = await self.finalizer.execute_edge_completion(state, exit_price=fill_px)
+                self._commit_finalized_record_locked(state, rec)
                 return
 
-            open_orders = await self.client.fetch_open_orders(sym)
+            open_orders = await self.broker.fetch_open_orders(sym)
             cur_px = self.last_prices.get(sym, fill_px)
-            plan = self.healer.plan_repair(
-                state=state,
-                open_orders=open_orders,
-                current_price=cur_px,
-                live_position_qty=state.position_qty,
-                filled_level_index=level.index,
-            )
+            plan = self.healer.plan_repair(state, open_orders, cur_px, state.position_qty, filled_level_index=level.index)
             if plan.sl_breached:
-                await self.finalizer.liquidate_locked(
-                    state, reason="STOP_LOSS", detail=f"SL breached on fill @ {cur_px:.6g}"
-                )
+                state.lifecycle = PositionLifecycleState.CLOSING
+                state.is_closing = True
+                self._persist(sym)
+                rec = await self.finalizer.execute_liquidation(state, cur_px, "STOP_LOSS", f"SL breached @ {cur_px:.6g}")
+                self._commit_finalized_record_locked(state, rec)
                 return
             if plan.edge_reached:
-                await self.finalizer.complete_at_unload_edge_locked(state, exit_price=cur_px)
+                state.lifecycle = PositionLifecycleState.CLOSING
+                state.is_closing = True
+                self._persist(sym)
+                rec = await self.finalizer.execute_edge_completion(state, exit_price=cur_px)
+                self._commit_finalized_record_locked(state, rec)
                 return
 
             await self.executor.apply_repair_plan(state, plan)
-            self.persist_symbol(sym)
+            self._persist(sym)
 
     async def on_position_update(self, event: PositionUpdateEvent) -> None:
-        """Реакция на ACCOUNT_UPDATE из UserDataStream: синк объёма и детекция внешнего закрытия."""
-        sym = event.symbol
-        side = event.side
+        sym, side = event.symbol, event.side
         if sym not in self.states:
             return
-
-        async with self.get_symbol_lock(sym):
+        async with self._lock(sym):
             state = self.states[sym][side]
-            abs_qty = abs(float(event.position_amt))
             if state.lifecycle in (PositionLifecycleState.IDLE, PositionLifecycleState.PENDING_ENTRY):
                 return
-
+            abs_qty = abs(float(event.position_amt))
             state.position_qty = abs_qty
             if event.entry_price > 0.0:
                 state.avg_entry_price = float(event.entry_price)
-
             if state.lifecycle == PositionLifecycleState.ACTIVE and abs_qty <= self.qty_zero_epsilon:
                 reason: ExitReasonType = (
                     "EDGE_TP" if state.cur_grid_index == state.final_unload_edge_index() else "EXTERNAL_CLOSE"
                 )
                 exit_px = self.last_prices.get(sym, state.avg_entry_price or state.entry_price or 0.0)
-                await self.client.cancel_orders_for_side(sym, side)
-                await self.finalizer.finalize_cycle_locked(
-                    state,
-                    exit_price=exit_px,
-                    reason=reason,
-                    detail="Position became zero on ACCOUNT_UPDATE",
-                )
+                await self.broker.cancel_orders_for_side(sym, side)
+                rec = await self.finalizer.build_cycle_record(state, exit_px, reason, "Position zero on ACCOUNT_UPDATE")
+                self._commit_finalized_record_locked(state, rec)
                 return
-
-            self.persist_symbol(sym)
+            self._persist(sym)
 
     async def check_stop_losses(self) -> int:
-        """Тиковая проверка виртуального SL активных сеток (вызывается главной 0.1s лупой)."""
         triggered = 0
         for sym, pair in self.states.items():
             px = self.last_prices.get(sym)
@@ -419,32 +431,94 @@ class PositionLifecycleFSM:
                     continue
                 breached = (px <= st.stop_loss_price) if side == "LONG" else (px >= st.stop_loss_price)
                 if breached:
-                    async with self.get_symbol_lock(sym):
+                    async with self._lock(sym):
                         if st.lifecycle == PositionLifecycleState.ACTIVE:
-                            await self.finalizer.liquidate_locked(
-                                st,
-                                reason="STOP_LOSS",
-                                detail=f"tick={px:.6g} breached SL={st.stop_loss_price:.6g}",
+                            st.lifecycle = PositionLifecycleState.CLOSING
+                            st.is_closing = True
+                            self._persist(sym)
+                            rec = await self.finalizer.execute_liquidation(
+                                st, px, "STOP_LOSS", f"tick={px:.6g} breached SL={st.stop_loss_price:.6g}"
                             )
+                            self._commit_finalized_record_locked(st, rec)
                             triggered += 1
         return triggered
 
-    async def cleanup_destructive_orphan(self, symbol: str, side: SideType, live_qty: float) -> None:
+    async def reconcile_side_from_exchange(
+        self,
+        symbol: str,
+        side: SideType,
+        live_qty: float,
+        live_entry: float,
+        side_orders: Sequence[Dict[str, Any]],
+    ) -> Dict[str, int]:
+        """Единый публичный вход реконсиляции одной стороны под per-symbol lock (вызывается из ExchangeReconciler)."""
+        res = {"healed_placed": 0, "healed_canceled": 0, "orphans_cleaned": 0, "closed_finalized": 0, "sl": 0, "edge": 0}
         sym = symbol.upper().strip()
-        async with self.get_symbol_lock(sym):
-            await self.finalizer.cleanup_destructive_orphan_locked(self.states[sym][side], live_qty)
+        eps = self.qty_zero_epsilon
 
-    async def finalize_closed_during_downtime(self, symbol: str, side: SideType) -> None:
-        sym = symbol.upper().strip()
-        async with self.get_symbol_lock(sym):
+        async with self._lock(sym):
             state = self.states[sym][side]
-            if state.lifecycle == PositionLifecycleState.IDLE:
-                return
-            await self.client.cancel_orders_for_side(sym, side)
-            exit_px = self.last_prices.get(sym, state.avg_entry_price or state.entry_price or 0.0)
-            await self.finalizer.finalize_cycle_locked(
-                state,
-                exit_price=exit_px,
-                reason="EXTERNAL_CLOSE",
-                detail="Position absent on exchange during reconciliation",
-            )
+
+            if state.lifecycle in (PositionLifecycleState.IDLE, PositionLifecycleState.PENDING_ENTRY):
+                if live_qty > eps:
+                    liq_q = await self.finalizer.execute_destructive_orphan_cleanup(sym, side, live_qty)
+                    state.reset_to_default(now_ts_ms=int(time.time() * 1000))
+                    self._persist(sym)
+                    self._emit_event(OrphanCleanedEvent(self.passport.slot_id, sym, side, liq_q))
+                    res["orphans_cleaned"] = 1
+                    return res
+                if side_orders:
+                    ids = [int(o["orderId"]) for o in side_orders]
+                    await self.broker.cancel_limit_orders(sym, ids)
+                    res["healed_canceled"] = len(ids)
+                if state.lifecycle == PositionLifecycleState.PENDING_ENTRY:
+                    state.reset_to_default(now_ts_ms=int(time.time() * 1000))
+                    self._persist(sym)
+                return res
+
+            if live_qty <= eps:
+                await self.broker.cancel_orders_for_side(sym, side)
+                exit_px = self.last_prices.get(sym, state.avg_entry_price or state.entry_price or 0.0)
+                rec = await self.finalizer.build_cycle_record(state, exit_px, "EXTERNAL_CLOSE", "Closed during downtime")
+                self._commit_finalized_record_locked(state, rec)
+                res["closed_finalized"] = 1
+                return res
+
+            if not state.has_saved_grid():
+                liq_q = await self.finalizer.execute_destructive_orphan_cleanup(sym, side, live_qty)
+                state.reset_to_default(now_ts_ms=int(time.time() * 1000))
+                self._persist(sym)
+                self._emit_event(OrphanCleanedEvent(self.passport.slot_id, sym, side, liq_q))
+                res["orphans_cleaned"] = 1
+                return res
+
+            state.lifecycle = PositionLifecycleState.ACTIVE
+            state.in_position = True
+            state.position_qty = live_qty
+            if live_entry > 0.0:
+                state.avg_entry_price = live_entry
+            cur_px = self.last_prices.get(sym, live_entry or state.entry_price or 0.0)
+            plan = self.healer.plan_repair(state, side_orders, cur_px, live_qty, filled_level_index=None)
+
+            if plan.sl_breached:
+                state.lifecycle = PositionLifecycleState.CLOSING
+                state.is_closing = True
+                self._persist(sym)
+                rec = await self.finalizer.execute_liquidation(state, cur_px, "STOP_LOSS", f"SL on reconcile @ {cur_px:.6g}")
+                self._commit_finalized_record_locked(state, rec)
+                res["sl"] = 1
+                return res
+            if plan.edge_reached:
+                state.lifecycle = PositionLifecycleState.CLOSING
+                state.is_closing = True
+                self._persist(sym)
+                rec = await self.finalizer.execute_edge_completion(state, exit_price=cur_px)
+                self._commit_finalized_record_locked(state, rec)
+                res["edge"] = 1
+                return res
+
+            applied = await self.executor.apply_repair_plan(state, plan)
+            res["healed_canceled"] = applied["canceled"]
+            res["healed_placed"] = applied["placed"]
+            self._persist(sym)
+            return res

@@ -1,5 +1,5 @@
 # Path: MarioGridBot/TG/tg_receiver.py
-# Role: Оркестратор aiogram 3 поллинга с IPv4-сессией, автореконнектом и whitelist-проверкой (пустой список = всем)
+# Role: Оркестратор aiogram 3 поллинга поверх RuntimeControlPort (IPv4-сессия, автореконнект, whitelist)
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, ErrorEvent, Message
 
 from MarioGridBot.c_log import UnifiedLogger
+from MarioGridBot.CORE.ports import RuntimeControlPort
 from MarioGridBot.TG.log_export_service import LogExportService
 from MarioGridBot.TG.router import MarioGridTelegramRouter
 
@@ -44,12 +45,12 @@ class ResilientAiohttpSession(AiohttpSession):
 class MarioGridTelegramReceiver:
     """Управляет жизненным циклом Telegram-бота MarioGridBot (полностью переносной узел)."""
 
-    def __init__(self, runtime: Any, token: str, allowed_users: Sequence[int], logs_dir: Path):
+    def __init__(self, runtime: RuntimeControlPort, token: str, allowed_users: Sequence[int], logs_dir: Path):
         self.logger = UnifiedLogger("MarioGridTGReceiver")
         self.runtime = runtime
         self.token = str(token or "").strip()
         self.allowed_users: List[int] = [int(u) for u in allowed_users]
-        self.log_service = LogExportService(logs_dir=logs_dir, runtime_store=getattr(runtime, "runtime_store", None))
+        self.log_service = LogExportService(logs_dir=logs_dir, backup_exporter=runtime.get_backup_exporter())
         self.router_handler = MarioGridTelegramRouter(runtime=runtime, log_service=self.log_service)
         self.bot: Optional[Bot] = None
         self.dp = Dispatcher(storage=MemoryStorage())

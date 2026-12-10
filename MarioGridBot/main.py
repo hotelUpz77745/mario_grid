@@ -12,7 +12,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from MarioGridBot.c_log import UnifiedLogger
-from MarioGridBot.CORE.runtime import MarioGridRuntime
+from MarioGridBot.runtime import MarioGridRuntime
 
 
 def build_runtime() -> MarioGridRuntime:

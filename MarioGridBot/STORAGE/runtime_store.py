@@ -1,38 +1,22 @@
-# Path: MarioGridBot/CORE/runtime_state_store.py
-# Role: Пер-символьное атомарное хранилище рантайма {LONG, SHORT} на диске (JSON), ресторация и экспорт бэкапа
+# Path: MarioGridBot/STORAGE/runtime_store.py
+# Role: Реализация RuntimeStateStorePort — пер-символьный атомарный JSON рантайма {LONG, SHORT} и экспорт бэкапа
 
 from __future__ import annotations
 
 import datetime
-import json
-import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.models import GridPositionState, SideType
-
-
-def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
-    """Атомарная запись JSON на диск (temp -> os.replace) с защитой от повреждения файла при краше."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp_path, path)
+from MarioGridBot.STORAGE.json_io import atomic_write_json, read_json_safe
 
 
 class RuntimeStateStore:
     """
-    Хранит прозрачный рантайм каждой монеты в CFG/runtime/<slot_id>/<symbol>.json:
-    {
-        "symbol": "SOLUSDT",
-        "slot_id": "markov_grid_main",
-        "LONG": { ... GridPositionState с явными ценами всех уровней и cur_grid_index ... },
-        "SHORT": { ... GridPositionState с явными ценами всех уровней и cur_grid_index ... },
-        "last_updated_ts_ms": 1700000000000
-    }
-    Обеспечивает доступ к кишкам рантайма оператору и точную ресторацию сетки после рестарта.
+    Хранит прозрачный рантайм каждой монеты в CFG/runtime/<slot_id>/<symbol>.json
+    (реализует RuntimeStateStorePort и BackupExportPort).
     """
 
     def __init__(self, runtime_dir: Path):
@@ -57,11 +41,11 @@ class RuntimeStateStore:
             "realized_balance_usd": float(start_balance_usd),
             "last_updated_ts_ms": int(time.time() * 1000),
         }
-        if not path.exists():
+        raw = read_json_safe(path)
+        if raw is None:
             atomic_write_json(path, default_meta)
             return default_meta
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
             return {
                 "slot_id": str(slot_id),
                 "start_balance_usd": float(raw["start_balance_usd"]),
@@ -92,7 +76,6 @@ class RuntimeStateStore:
         slot_id: str,
         symbols: Iterable[str],
     ) -> Dict[str, Dict[SideType, GridPositionState]]:
-        """Загружает {SYMBOL: {'LONG': GridPositionState, 'SHORT': GridPositionState}} с диска."""
         out: Dict[str, Dict[SideType, GridPositionState]] = {}
         for raw_sym in symbols:
             sym = raw_sym.upper().strip()
@@ -101,12 +84,12 @@ class RuntimeStateStore:
                 "LONG": GridPositionState(symbol=sym, side="LONG"),
                 "SHORT": GridPositionState(symbol=sym, side="SHORT"),
             }
-            if not path.exists():
+            data = read_json_safe(path)
+            if data is None:
                 out[sym] = default_pair
                 self.save_symbol_states(slot_id, sym, default_pair)
                 continue
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
                 out[sym] = {
                     "LONG": GridPositionState.from_dict(data["LONG"]),
                     "SHORT": GridPositionState.from_dict(data["SHORT"]),
@@ -124,18 +107,16 @@ class RuntimeStateStore:
         pair: Dict[SideType, GridPositionState],
     ) -> None:
         sym = symbol.upper().strip()
-        now_ms = int(time.time() * 1000)
         payload = {
             "symbol": sym,
             "slot_id": str(slot_id),
             "LONG": pair["LONG"].to_dict(),
             "SHORT": pair["SHORT"].to_dict(),
-            "last_updated_ts_ms": now_ms,
+            "last_updated_ts_ms": int(time.time() * 1000),
         }
         atomic_write_json(self.symbol_path(slot_id, sym), payload)
 
     def export_backup(self, output_dir: Optional[Path] = None) -> Path:
-        """Собирает все пер-символьные файлы рантайма в один читаемый JSON-бэкап для Telegram."""
         target_dir = Path(output_dir) if output_dir is not None else (self.runtime_dir / "_backups")
         target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -147,12 +128,11 @@ class RuntimeStateStore:
                     continue
                 slot_data: Dict[str, Any] = {}
                 for jf in sorted(item.glob("*.json")):
-                    try:
-                        slot_data[jf.stem] = json.loads(jf.read_text(encoding="utf-8"))
+                    parsed = read_json_safe(jf)
+                    if parsed is not None:
+                        slot_data[jf.stem] = parsed
                         if not jf.stem.startswith("_"):
                             total_symbols += 1
-                    except Exception as exc:
-                        self.logger.warning(f"Backup skip unreadable {jf}: {exc}")
                 slots_payload[item.name] = slot_data
 
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -165,8 +145,7 @@ class RuntimeStateStore:
             },
             "slots": slots_payload,
         }
-        ts_str = now.strftime("%Y%m%d_%H%M%S")
-        backup_file = target_dir / f"runtime_backup_{ts_str}.json"
+        backup_file = target_dir / f"runtime_backup_{now.strftime('%Y%m%d_%H%M%S')}.json"
         latest_file = target_dir / "runtime_backup_latest.json"
         atomic_write_json(backup_file, payload)
         atomic_write_json(latest_file, payload)

@@ -1,14 +1,14 @@
 # Path: MarioGridBot/CORE/spec_manager.py
-# Role: Доменный менеджер биржевых спецификаций (Decimal tickSize, stepSize, minQty, minNotional; без сетевых вызовов)
+# Role: Чистая доменная математика биржевых спецификаций (Decimal tickSize, stepSize, minQty, minNotional; 0 дискового I/O)
 
 from __future__ import annotations
 
-import json
 import time
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
-from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional
+
+from MarioGridBot.CORE.ports import SpecCacheStorePort
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,22 +22,18 @@ class SymbolSpec:
 
 class SpecManager:
     """
-    Чистый доменный менеджер округления цен/объёмов строго по правилам Binance USD-M Futures:
-    - загружает спецификации из CACHE/specifications.json;
-    - обновление выполняется только через DI-fetcher;
-    - работает через Decimal для исключения ошибок float-представления.
+    Чистый доменный менеджер округления цен/объёмов (0 прямого файлового и сетевого I/O):
+    - персистентный кэш инжектится через SpecCacheStorePort (STORAGE/spec_cache_store.py);
+    - обновление с биржи инжектится через async fetcher.
     """
 
     def __init__(
         self,
         specs_cfg: Optional[Dict[str, Dict[str, Any]]] = None,
-        cache_path: Optional[Path] = None,
-        ttl_sec: float = 86400.0,
+        cache_store: Optional[SpecCacheStorePort] = None,
     ):
         self._specs: Dict[str, SymbolSpec] = {}
-        self.cache_path: Optional[Path] = Path(cache_path) if cache_path is not None else None
-        self.ttl_sec: float = float(ttl_sec)
-        self._last_loaded_ts: Optional[float] = None
+        self.cache_store: Optional[SpecCacheStorePort] = cache_store
 
         if specs_cfg:
             for sym, raw in specs_cfg.items():
@@ -48,32 +44,26 @@ class SpecManager:
                     min_qty=raw["min_qty"],
                     min_notional_usd=float(raw["min_notional_usd"]),
                 )
-            self._last_loaded_ts = time.time()
 
     def is_cache_stale(self) -> bool:
-        if self.cache_path is None or not self.cache_path.exists():
-            return True
-        return (time.time() - self.cache_path.stat().st_mtime) >= self.ttl_sec
+        return True if self.cache_store is None else self.cache_store.is_stale()
 
     def has_spec(self, symbol: str) -> bool:
         return symbol.upper().strip() in self._specs
 
     def load_from_cache_if_exists(self) -> int:
-        if self.cache_path is None or not self.cache_path.exists():
+        if self.cache_store is None:
             return 0
-        raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
-        count = self.load_exchange_info_payload(raw)
-        self._last_loaded_ts = time.time()
-        return count
+        payload = self.cache_store.load_payload()
+        if payload is None:
+            return 0
+        return self.load_exchange_info_payload(payload)
 
     async def refresh_from_exchange_async(
         self,
         fetcher: Callable[[], Awaitable[Dict[str, Any]]],
     ) -> int:
         payload = await fetcher()
-        return self._save_and_load_payload(payload)
-
-    def _save_and_load_payload(self, payload: Dict[str, Any]) -> int:
         compact_symbols = []
         for row in payload.get("symbols", []):
             if not isinstance(row, dict) or "symbol" not in row:
@@ -92,12 +82,9 @@ class SpecManager:
                     }
                 )
         out_payload = {"updated_ts_ms": int(time.time() * 1000), "symbols": compact_symbols}
-        if self.cache_path is not None:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self.cache_path.write_text(json.dumps(out_payload, indent=2), encoding="utf-8")
-        count = self.load_exchange_info_payload(out_payload)
-        self._last_loaded_ts = time.time()
-        return count
+        if self.cache_store is not None:
+            self.cache_store.save_payload(out_payload)
+        return self.load_exchange_info_payload(out_payload)
 
     def load_exchange_info_payload(self, payload: Dict[str, Any]) -> int:
         loaded = 0

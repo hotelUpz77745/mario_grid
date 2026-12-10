@@ -1,5 +1,5 @@
 # Path: MarioGridBot/TG/log_export_service.py
-# Role: Сервис выгрузки хвоста логов, ZIP-архивов ротаций и Runtime Backup (.json) в Telegram
+# Role: Сервис выгрузки хвоста логов, ZIP-архивов ротаций и Runtime Backup через BackupExportPort
 
 from __future__ import annotations
 
@@ -14,15 +14,15 @@ from aiogram.exceptions import TelegramNetworkError
 from aiogram.types import CallbackQuery, FSInputFile
 
 from MarioGridBot.c_log import UnifiedLogger
-from MarioGridBot.CORE.runtime_state_store import RuntimeStateStore
+from MarioGridBot.CORE.ports import BackupExportPort
 
 
 class LogExportService:
-    """Инкапсулирует чтение хвоста логов, ZIP-упаковку и выгрузку Runtime Backup в Telegram."""
+    """Инкапсулирует чтение хвоста логов, ZIP-упаковку и выгрузку Runtime Backup через порт BackupExportPort."""
 
-    def __init__(self, logs_dir: Path, runtime_store: Optional[RuntimeStateStore] = None):
+    def __init__(self, logs_dir: Path, backup_exporter: Optional[BackupExportPort] = None):
         self.logs_dir = Path(logs_dir)
-        self.runtime_store = runtime_store
+        self.backup_exporter = backup_exporter
         self.logger = UnifiedLogger("TGLogExportService")
 
     @staticmethod
@@ -132,10 +132,10 @@ class LogExportService:
     async def send_runtime_backup(self, callback: CallbackQuery) -> None:
         if callback.message is None:
             return
-        if self.runtime_store is None:
-            await callback.message.answer("⚠️ RuntimeStore не подключён.")
+        if self.backup_exporter is None:
+            await callback.message.answer("⚠️ BackupExportPort не подключён.")
             return
-        backup_file = self.runtime_store.export_backup()
+        backup_file = self.backup_exporter.export_backup()
         kb_sz = backup_file.stat().st_size / 1024.0
         await self.send_document_with_retry(
             callback,

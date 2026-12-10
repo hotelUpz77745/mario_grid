@@ -1,5 +1,5 @@
-# Path: MarioGridBot/CORE/runtime.py
-# Role: Главный оркестратор рантайма MarioGridBot (прогрев 220д, WS цен + UserDataStream, 0.1s SL-лупа, REST-аудит, TG)
+# Path: MarioGridBot/runtime.py
+# Role: Composition Root MarioGridBot — единственное место склейки CORE, STORAGE, API, ANALYTICS и TG
 
 from __future__ import annotations
 
@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from MarioGridBot.ANALYTICS.grid_analytics import GridAnalyticsManager
+from MarioGridBot.ANALYTICS.plotter import generate_equity_curve
+from MarioGridBot.API.BINANCE.income_collector import IncomeCollector
 from MarioGridBot.API.BINANCE.rest_client import BinanceFuturesAsyncClient
 from MarioGridBot.API.BINANCE.user_data_stream import BinanceUserDataStream
-from MarioGridBot.API.BINANCE.ws_price_stream import BinanceHotPriceStream, PriceTick
+from MarioGridBot.API.BINANCE.ws_price_stream import BinanceHotPriceStream
 from MarioGridBot.API.env_loader import load_dotenv_file
 from MarioGridBot.c_log import UnifiedLogger, configure_file_logging
 from MarioGridBot.CORE.candle_aggregator import CandleAggregator, timeframe_to_ms
@@ -24,6 +26,7 @@ from MarioGridBot.CORE.config_loader import (
     UserDataStreamConfig,
     WsPriceStreamConfig,
 )
+from MarioGridBot.CORE.events import ActiveGridBrief, DomainEvent, PriceTick, StatusSnapshot
 from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
 from MarioGridBot.CORE.FSM.reconciler import ExchangeReconciler
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
@@ -32,15 +35,20 @@ from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
 from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
 from MarioGridBot.CORE.MARKOV.signal_engine import MarkovSignalEngine
 from MarioGridBot.CORE.models import Candle
-from MarioGridBot.CORE.runtime_state_store import RuntimeStateStore, atomic_write_json
+from MarioGridBot.CORE.ports import BackupExportPort
 from MarioGridBot.CORE.spec_manager import SpecManager
+from MarioGridBot.STORAGE.analytics_store import JsonCsvAnalyticsStore
+from MarioGridBot.STORAGE.json_io import atomic_write_json
+from MarioGridBot.STORAGE.runtime_store import RuntimeStateStore
+from MarioGridBot.STORAGE.spec_cache_store import JsonSpecCacheStore
+from MarioGridBot.TG.alert_formatter import format_domain_event_html
 from MarioGridBot.TG.tg_adapter import TelegramAdapter, resolve_tg_token_from_env
 from MarioGridBot.TG.tg_receiver import MarioGridTelegramReceiver
 
 
 @dataclass
 class GridStrategySlot:
-    """Один изолированный торговый слот MarioGrid (свой API-клиент, Марков, FSM, Reconciler, UDS, Analytics)."""
+    """Один изолированный торговый слот MarioGrid (свой API, Марков, FSM, Reconciler, UDS, Analytics)."""
 
     passport: StrategyPassport
     client: Any
@@ -54,10 +62,10 @@ class GridStrategySlot:
 
 class MarioGridRuntime:
     """
-    Оркестратор боевого сеточного бота MarioGridBot:
-    - собирает все слоты из app.json['active_strategies'];
-    - прогревает 220д 4H свечей для Маркова, VPVR и локальных экстремумов;
-    - запускает WS цен, UserDataStream (ACCOUNT_UPDATE + ORDER_TRADE_UPDATE), 0.1s SL-лупу, REST-аудит и TG.
+    Composition Root боевого сеточного бота (реализует RuntimeControlPort для Telegram UI):
+    - собирает все слои (CORE + STORAGE + API + ANALYTICS + TG);
+    - преобразует доменные события ядра (DomainEvent) в HTML-алерты через TG/alert_formatter.py;
+    - управляет прогревом 220д 4H, стримами, 0.1s SL-лупой и фоновым REST-аудитом.
     """
 
     def __init__(
@@ -96,14 +104,19 @@ class MarioGridRuntime:
         self.is_running: bool = False
         self._alert_loop: Optional[asyncio.AbstractEventLoop] = None
 
-    def _dispatch_tg_alert(self, html_text: str) -> None:
+    def _on_domain_event(self, event: DomainEvent) -> None:
         if self.tg_adapter is None or not self.tg_adapter.token:
+            return
+        html = format_domain_event_html(event)
+        if not html:
             return
         try:
             loop = self._alert_loop or asyncio.get_running_loop()
-            loop.create_task(self.tg_adapter.send_alert(html_text))
+            loop.create_task(self.tg_adapter.send_alert(html))
         except RuntimeError:
             pass
+
+    # -------------------- RuntimeControlPort (для TG UI) --------------------
 
     def start_trading(self, persist_app_cfg: bool = True) -> bool:
         if not self.is_paused:
@@ -127,12 +140,79 @@ class MarioGridRuntime:
         self.logger.info("Trading state switched -> PAUSED (open grids, Ping-Pong & SL still monitored)")
         return True
 
+    def get_backup_exporter(self) -> Optional[BackupExportPort]:
+        return self.runtime_store
+
+    def get_status_snapshot(self) -> StatusSnapshot:
+        price_ok = bool(self.price_stream.ready.is_set())
+        if not self.slots:
+            return StatusSnapshot(self.is_paused, price_ok, self.game_loop_interval_sec)
+        slot = self.slots[0]
+        p = slot.passport
+        briefs = [
+            ActiveGridBrief(
+                symbol=gs.symbol,
+                side=gs.side,
+                cur_grid_index=gs.cur_grid_index,
+                total_levels=len(gs.levels),
+                lower_price=gs.lower_price,
+                upper_price=gs.upper_price,
+                stop_loss_price=gs.stop_loss_price,
+                grid_fills_count=gs.grid_fills_count,
+            )
+            for gs in slot.fsm.get_active_states()
+        ]
+        return StatusSnapshot(
+            is_paused=self.is_paused,
+            price_ws_ready=price_ok,
+            game_loop_interval_sec=self.game_loop_interval_sec,
+            slot_id=p.slot_id,
+            strategy_id=p.strategy_id,
+            uds_connected=bool(slot.user_stream.is_connected),
+            grid_mode=p.grid.mode,
+            zone_ratio_mode=p.zone_ratio.mode,
+            hedge_mode=p.hedge_mode,
+            sizing_mode=p.sizing.mode,
+            symbols_count=len(p.symbols),
+            equity_usd=slot.fsm.get_equity_usd(),
+            max_open_grids=p.max_open_grids,
+            active_grids=briefs,
+        )
+
+    def get_primary_analytics_state(self) -> Optional[Dict[str, Any]]:
+        if not self.slots:
+            return None
+        slot = self.slots[0]
+        slot.analytics.update_active_grids(
+            slot.fsm.get_active_states(), slot.fsm.last_prices, slot.fsm.get_equity_usd()
+        )
+        return dict(slot.analytics.state)
+
+    def get_primary_ledger_path(self) -> Optional[Path]:
+        if not self.slots:
+            return None
+        slot = self.slots[0]
+        slot.analytics.flush()
+        return slot.analytics.ledger_path
+
+    def generate_primary_equity_chart(self) -> Optional[Path]:
+        if not self.slots:
+            return None
+        slot = self.slots[0]
+        slot.analytics.update_active_grids(
+            slot.fsm.get_active_states(), slot.fsm.last_prices, slot.fsm.get_equity_usd()
+        )
+        slot.analytics.flush()
+        return generate_equity_curve(slot.analytics)
+
     def _persist_auto_start(self, value: bool) -> None:
         try:
             self.app_cfg["app"]["auto_start"] = bool(value)
             atomic_write_json(self.app_cfg_path, self.app_cfg)
         except Exception as exc:
             self.logger.warning(f"Failed to persist app.auto_start={value}: {exc}")
+
+    # -------------------- Composition Factory --------------------
 
     @classmethod
     def from_app_config(
@@ -165,10 +245,11 @@ class MarioGridRuntime:
         an_cfg = app_cfg["analytics"]
 
         sc = app_cfg["specs_cache"]
-        spec_manager = SpecManager(
+        spec_cache_store = JsonSpecCacheStore(
             cache_path=(b_dir / str(sc["path"])).resolve(),
             ttl_sec=float(sc["ttl_sec"]),
         )
+        spec_manager = SpecManager(cache_store=spec_cache_store)
         spec_manager.load_from_cache_if_exists()
 
         runtime_store = RuntimeStateStore(runtime_dir=(b_dir / str(app_cfg["paths"]["runtime_dir"])).resolve())
@@ -183,13 +264,14 @@ class MarioGridRuntime:
         passports = StrictConfigLoader.load_enabled_slots(b_dir, app_cfg)
         runtime_ref: List[Optional["MarioGridRuntime"]] = [None]
 
-        def _on_alert(text: str) -> None:
+        def _sink(ev: DomainEvent) -> None:
             if runtime_ref[0] is not None:
-                runtime_ref[0]._dispatch_tg_alert(text)
+                runtime_ref[0]._on_domain_event(ev)
 
         slots: List[GridStrategySlot] = []
         all_symbols: set[str] = set()
         used_by_account: Dict[str, set[str]] = {}
+        income_collector = IncomeCollector()
 
         for p in passports:
             acc_set = used_by_account.setdefault(p.api_key_name, set())
@@ -204,22 +286,25 @@ class MarioGridRuntime:
                 if client_factory is not None
                 else BinanceFuturesAsyncClient(bf_cfg, p.api_key_name, p.api_secret_name)
             )
+            analytics_store = JsonCsvAnalyticsStore(
+                slot_id=p.slot_id,
+                storage_dir=analytics_dir,
+                snapshot_interval_sec=int(an_cfg["snapshot_interval_sec"]),
+                snapshot_retention_days=float(an_cfg["snapshot_retention_days"]),
+            )
             analytics = GridAnalyticsManager(
                 slot_id=p.slot_id,
                 strategy_id=p.strategy_id,
                 start_balance_usd=p.start_balance_usd,
-                storage_dir=analytics_dir,
                 symbols=p.symbols,
-                snapshot_interval_sec=int(an_cfg["snapshot_interval_sec"]),
-                snapshot_retention_days=float(an_cfg["snapshot_retention_days"]),
+                store=analytics_store,
                 extrema_flush_sec=float(an_cfg["extrema_flush_sec"]),
             )
             hist_len = max(p.zone_ratio.vpvr_lookback_candles, p.zone_ratio.extremes_lookback_candles, 150) + 50
             aggregator = CandleAggregator(p.markov.candle_timeframe, history_maxlen=hist_len)
             markov_engine = MarkovSignalEngine(p.markov, p.symbols)
             zone_resolver = ZoneRatioResolverFactory.create(p.zone_ratio)
-            sizer = GridCapitalSizer(p.sizing)
-            grid_builder = GridBuilderFactory.create(p.grid, sizer, spec_manager)
+            grid_builder = GridBuilderFactory.create(p.grid, GridCapitalSizer(p.sizing), spec_manager)
             grid_validator = GridValidator(spec_manager, bf_cfg.min_notional_safety_ratio)
             healer = GridTopologyHealer(
                 spec_manager=spec_manager,
@@ -229,7 +314,7 @@ class MarioGridRuntime:
             )
             fsm = PositionLifecycleFSM(
                 passport=p,
-                client=client,
+                broker=client,
                 spec_manager=spec_manager,
                 runtime_store=runtime_store,
                 zone_resolver=zone_resolver,
@@ -239,7 +324,8 @@ class MarioGridRuntime:
                 analytics=analytics,
                 qty_zero_epsilon=bf_cfg.qty_zero_epsilon,
                 taker_fee_rate=bf_cfg.taker_fee_rate,
-                on_alert=_on_alert,
+                income_collector=income_collector,
+                on_event=_sink,
             )
             reconciler = ExchangeReconciler(fsm)
 
@@ -257,33 +343,14 @@ class MarioGridRuntime:
                 on_connected=_on_uds_connected,
             )
             slots.append(
-                GridStrategySlot(
-                    passport=p,
-                    client=client,
-                    aggregator=aggregator,
-                    markov_engine=markov_engine,
-                    fsm=fsm,
-                    reconciler=reconciler,
-                    analytics=analytics,
-                    user_stream=user_stream,
-                )
+                GridStrategySlot(p, client, aggregator, markov_engine, fsm, reconciler, analytics, user_stream)
             )
 
         price_stream = BinanceHotPriceStream(sorted(all_symbols), bf_cfg.ws_base_url, ws_cfg)
         public_client = BinanceFuturesAsyncClient(bf_cfg, "PUBLIC", "PUBLIC", api_key="", api_secret="")
 
         rt = cls(
-            app_cfg=app_cfg,
-            app_cfg_path=cfg_path,
-            bot_dir=b_dir,
-            bf_cfg=bf_cfg,
-            spec_manager=spec_manager,
-            runtime_store=runtime_store,
-            slots=slots,
-            price_stream=price_stream,
-            public_client=public_client,
-            tg_adapter=tg_adapter,
-            tg_receiver=None,
+            app_cfg, cfg_path, b_dir, bf_cfg, spec_manager, runtime_store, slots, price_stream, public_client, tg_adapter, None
         )
         runtime_ref[0] = rt
         if tg_enabled:
@@ -292,13 +359,10 @@ class MarioGridRuntime:
             )
         return rt
 
+    # -------------------- Warmup & Async Event Loops --------------------
+
     async def _fetch_klines_range(
-        self,
-        symbol: str,
-        interval: str,
-        tf_ms: int,
-        start_ms: int,
-        end_ms: int,
+        self, symbol: str, interval: str, tf_ms: int, start_ms: int, end_ms: int
     ) -> List[Candle]:
         out: List[Candle] = []
         cursor = int(start_ms)
@@ -309,8 +373,7 @@ class MarioGridRuntime:
                 break
             last_open = cursor
             for r in rows:
-                open_ms = int(r[0])
-                close_ms = int(r[6]) + 1
+                open_ms, close_ms = int(r[0]), int(r[6]) + 1
                 if close_ms > end_ms:
                     continue
                 out.append(Candle(sym, open_ms, close_ms, float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5])))
@@ -322,7 +385,6 @@ class MarioGridRuntime:
         return out
 
     async def warmup_and_reconcile(self) -> int:
-        """Обновляет спецификации, прогревает 220д 4H свечей для Маркова/VPVR и выполняет стартовый REST-аудит."""
         if self.spec_manager.is_cache_stale():
             try:
                 cnt = await self.spec_manager.refresh_from_exchange_async(self.public_client.get_exchange_info)
@@ -332,7 +394,6 @@ class MarioGridRuntime:
 
         ref_now = int(time.time() * 1000)
         total_bars = 0
-
         for slot in self.slots:
             tf = slot.passport.markov.candle_timeframe
             tf_ms = timeframe_to_ms(tf)
@@ -349,7 +410,6 @@ class MarioGridRuntime:
                 if bars:
                     slot.fsm.on_price_tick(sym, bars[-1].close)
 
-            # Актуализируем свежие цены перед стартовой реконсиляцией
             bulk_px = await self.public_client.get_prices_bulk(slot.passport.symbols)
             for sym, px in bulk_px.items():
                 slot.fsm.on_price_tick(sym, px)
@@ -361,7 +421,7 @@ class MarioGridRuntime:
             )
             slot.analytics.flush()
             self.logger.info(
-                f"[{slot.passport.slot_id}] Warmup+Reconcile done ({total_bars} bars, {self.bf_cfg.warmup_days}d) "
+                f"[{slot.passport.slot_id}] Warmup+Reconcile done ({total_bars} bars) "
                 f"| stats={rec_stats} | state={'PAUSED' if self.is_paused else 'RUNNING'}"
             )
         return total_bars
@@ -376,8 +436,7 @@ class MarioGridRuntime:
             if closed_bar is not None:
                 signal = slot.markov_engine.update_and_evaluate(sym, closed_bar)
                 if signal is not None:
-                    recent = slot.aggregator.get_recent_candles(sym)
-                    await slot.fsm.handle_markov_signal(signal, recent)
+                    await slot.fsm.handle_markov_signal(signal, slot.aggregator.get_recent_candles(sym))
 
     async def _game_loop(self) -> None:
         last_reconcile = time.monotonic()

@@ -7,47 +7,13 @@ import asyncio
 import contextlib
 import json
 import socket
-from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
 
 import aiohttp
 
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.config_loader import UserDataStreamConfig
-from MarioGridBot.CORE.models import OrderSideType, SideType
-
-
-@dataclass(frozen=True, slots=True)
-class PositionUpdateEvent:
-    """Событие изменения позиции ACCOUNT_UPDATE из User Data Stream."""
-
-    symbol: str
-    side: SideType
-    position_amt: float
-    entry_price: float
-    event_time_ms: int
-
-
-@dataclass(frozen=True, slots=True)
-class OrderTradeUpdateEvent:
-    """Событие исполнения/изменения ордера ORDER_TRADE_UPDATE из User Data Stream."""
-
-    symbol: str
-    position_side: SideType
-    order_side: OrderSideType
-    order_id: int
-    client_order_id: str
-    status: str
-    order_type: str
-    price: float
-    avg_price: float
-    orig_qty: float
-    executed_qty: float
-    last_filled_qty: float
-    realized_pnl_usd: float
-    commission_amount: float
-    commission_asset: str
-    event_time_ms: int
+from MarioGridBot.CORE.events import OrderTradeUpdateEvent, PositionUpdateEvent
 
 
 class BinanceListenKeyManager:
