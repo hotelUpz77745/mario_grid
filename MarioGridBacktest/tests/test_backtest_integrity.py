@@ -410,6 +410,23 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(s_jit.fsm.get_equity_usd(), s_raw.fsm.get_equity_usd(), places=8)
         self.assertAlmostEqual(s_jit.fsm.realized_balance_usd, s_raw.fsm.realized_balance_usd, places=8)
 
+    def test_fiveyear_1m_4pt_expansion_and_mario_5y_benchmarks(self) -> None:
+        """Проверяет порядок консервативных 4pt-тиков из 1m-свечей и загрузку эталонов Mario 5Y."""
+        from MarioGridBacktest.run_fiveyear_1m import _expand_1m_to_4pt_ticks, load_mario_5y_benchmarks
+
+        ts = np.asarray([60_000, 120_000], dtype=np.int64)
+        # 1-я свеча зелёная (O=100, H=105, L=98, C=104) -> O, L, H, C
+        # 2-я свеча красная (O=104, H=106, L=99, C=101) -> O, H, L, C
+        oh = np.asarray([[100.0, 105.0, 98.0, 104.0, 10.0], [104.0, 106.0, 99.0, 101.0, 12.0]], dtype=np.float64)
+        t4, p4 = _expand_1m_to_4pt_ticks(ts, oh)
+        self.assertEqual(p4.tolist(), [100.0, 98.0, 105.0, 104.0, 104.0, 106.0, 99.0, 101.0])
+        self.assertTrue(bool(np.all(t4[1:] > t4[:-1])))
+
+        runner = TickBacktestRunner(BT_DIR)
+        b5 = load_mario_5y_benchmarks(runner.cfg["data_sources"]["mario_reports_dir"])
+        self.assertEqual(len(b5), 3)
+        self.assertTrue(any("Alpha14" in b["name"] for b in b5))
+
 
 if __name__ == "__main__":
     unittest.main()
