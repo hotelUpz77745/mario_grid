@@ -112,8 +112,10 @@ C:\Users\user\Desktop\My_Pro\HP_EliteBook_735_old\MY\sax_grid_bot
   - Устранена гонка `ACCOUNT_UPDATE ↔ ORDER_TRADE_UPDATE`: `position_qty` синхронизируется авторитетно без двойного учёта, а ранний `ACCOUNT_UPDATE (pa=0)` на крайнем разгрузочном уровне корректно классифицируется как `EDGE_TP` (проверкой исчезновения `edge_lvl.order_id` из открытых ордеров).
   - Live 4H-свечи переведены на официальный биржевой `<sym>@kline_<tf>` (точные OHLCV с реальным объёмом для VPVR/Маркова + REST-догонялка при реконнекте WS); `BinanceUserDataStream` переведён на нативный `ws.receive(timeout=5.0)`.
   - `IncomeCollector` режет длинные циклы (> 7 дней) на чанки `<= 6` дней с дедупликацией сделок/фандинга и паузой `settle_delay_sec` под индексацию свежей `MARKET`-сделки. Все 7 кейсов покрыты регрессионными тестами в `tests/test_prod_hardening.py`.
+- **ADR-009 (Бумажный бот `MarioGridPaper`):** Закрыт `[TD-PAPER-1]`. Реализован полноценный бумажный бот поверх общего ядра `MarioGridBot/CORE` + `STORAGE` + `ANALYTICS` + `TG`:
+  - `MarioGridPaper/BROKER/paper_broker.py` + `MarioGridPaper/STORAGE/paper_broker_store.py` реализуют `ExchangeBrokerPort` и `IncomeCollectorPort` (виртуальный HEDGE-стакан на живых тиках, проскальзывание MARKET, maker/taker-комиссии, немедленно-исполнимые лимитки, атомарная персистенция для честного рестарта).
+  - `MarioGridPaper/runtime.py` и `MarioGridPaper/CFG/app_paper.json` работают без биржевых API-ключей (публичный Binance WS `@trade` + `@kline_4h` + `exchangeInfo`/`klines`), с отдельной папкой аналитики/рантайма/логов и отдельным Telegram-токеном `TG_TOKEN_PAPER` (`PAPER HEDGE`). Покрыто 5 E2E-тестами в `MarioGridPaper/tests/test_paper_bot.py`.
 - **Техдолг на следующие этапы:**
-  - `[TD-PAPER-1]` Реализовать `PaperGridBroker` в `MarioGridPaper/` поверх общего ядра `MarioGridBot/CORE/`.
   - `[TD-BT-1]` Реализовать 1m-бэктестер в `MarioGridBacktest/` для прогона и сравнения всех 5 паспортов `MarioGridBot/CFG/strategies/*.json`.
 
 

@@ -20,6 +20,7 @@ MarioGridBot/ANALYTICS/images/
 MarioGridPaper/logs/
 MarioGridPaper/CACHE/
 MarioGridPaper/CFG/runtime/
+MarioGridPaper/CFG/paper_broker/
 MarioGridPaper/ANALYTICS/
 MarioGridBacktest/CACHE/
 MarioGridBacktest/DATA/

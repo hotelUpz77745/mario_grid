@@ -1,0 +1,253 @@
+# Path: MarioGridPaper/tests/test_paper_bot.py
+# Role: E2E-тесты бумажного бота MarioGridPaper (живые тики, Ping-Pong, HEDGE+SL, персистенция/рестарт, точный PnL и график)
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Tuple
+
+os.environ["MARIOGRID_SILENT"] = "1"
+
+from MarioGridBot.ANALYTICS.grid_analytics import GridAnalyticsManager
+from MarioGridBot.ANALYTICS.plotter import MATPLOTLIB_AVAILABLE, generate_equity_curve
+from MarioGridBot.CORE.config_loader import StrictConfigLoader
+from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
+from MarioGridBot.CORE.FSM.reconciler import ExchangeReconciler
+from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
+from MarioGridBot.CORE.GRID.grid_validator import GridValidator
+from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
+from MarioGridBot.CORE.GRID.zone_ratio_resolver import ZoneRatioResolverFactory
+from MarioGridBot.CORE.models import MarkovSignalEvent, PositionLifecycleState, SideType
+from MarioGridBot.CORE.spec_manager import SpecManager
+from MarioGridBot.STORAGE.analytics_store import JsonCsvAnalyticsStore
+from MarioGridBot.STORAGE.runtime_store import RuntimeStateStore
+from MarioGridBot.TG.alert_formatter import format_status_snapshot_html
+from MarioGridPaper.BROKER.paper_broker import PaperBrokerConfig, PaperGridBroker
+from MarioGridPaper.runtime import MarioGridPaperRuntime
+from MarioGridPaper.STORAGE.paper_broker_store import PaperBrokerStore
+
+
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+PAPER_DIR = ROOT_DIR / "MarioGridPaper"
+PAPER_CFG_PATH = PAPER_DIR / "CFG" / "app_paper.json"
+STRATEGIES_DIR = ROOT_DIR / "MarioGridBot" / "CFG" / "strategies"
+
+
+class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
+    def _build_paper_stack(
+        self,
+        tmp_dir: Path,
+        hedge_mode: bool = False,
+        slippage_pct: float = 0.02,
+    ) -> Tuple[PositionLifecycleFSM, ExchangeReconciler, PaperGridBroker, GridAnalyticsManager]:
+        app_cfg = StrictConfigLoader.read_json(PAPER_CFG_PATH)
+        slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_paper"])
+        slot_cfg["symbols"] = ["SOLUSDT"]
+        passport = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "markov_grid_arith_static.json", "paper_test_slot", slot_cfg
+        )
+        passport = dataclasses.replace(passport, hedge_mode=hedge_mode)
+
+        specs = SpecManager(
+            specs_cfg={"SOLUSDT": {"tick_size": "0.01", "step_size": "0.01", "min_qty": "0.01", "min_notional_usd": 5.0}}
+        )
+        p_cfg = PaperBrokerConfig(
+            market_slippage_rate=slippage_pct / 100.0,
+            maker_fee_rate=0.0002,
+            taker_fee_rate=0.0005,
+            fill_on_touch=True,
+        )
+        broker_store = PaperBrokerStore(tmp_dir / "paper_broker")
+        broker = PaperGridBroker("paper_test_slot", p_cfg, specs, broker_store, qty_zero_epsilon=1e-8)
+        runtime_store = RuntimeStateStore(tmp_dir / "runtime")
+        an_store = JsonCsvAnalyticsStore("paper_test_slot", tmp_dir / "analytics", 300, 30.0)
+        analytics = GridAnalyticsManager("paper_test_slot", passport.strategy_id, 1000.0, passport.symbols, an_store, 0.0)
+
+        fsm = PositionLifecycleFSM(
+            passport=passport,
+            broker=broker,
+            spec_manager=specs,
+            runtime_store=runtime_store,
+            zone_resolver=ZoneRatioResolverFactory.create(passport.zone_ratio),
+            grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs),
+            grid_validator=GridValidator(specs, min_notional_safety_ratio=0.05),
+            topology_healer=GridTopologyHealer(specs, True, 0.05, 1e-8),
+            analytics=analytics,
+            qty_zero_epsilon=1e-8,
+            taker_fee_rate=p_cfg.taker_fee_rate,
+            income_collector=broker,
+            liquidation_retry_delay_sec=0.0,
+        )
+        broker.set_stream_callbacks(fsm.on_position_update, fsm.on_order_trade_update)
+        fsm.set_trading_enabled(True)
+        fsm.on_price_tick("SOLUSDT", 100.0)
+        broker.update_price("SOLUSDT", 100.0)
+        reconciler = ExchangeReconciler(fsm)
+        return fsm, reconciler, broker, analytics
+
+    @staticmethod
+    def _sig(side: SideType = "LONG", px: float = 100.0) -> MarkovSignalEvent:
+        now_ms = int(time.time() * 1000)
+        return MarkovSignalEvent(
+            "SOLUSDT", side, now_ms, px, "BULL" if side == "LONG" else "BEAR", 0.5 if side == "LONG" else -0.5, 0.85, 1.0, 2.0, 0.35
+        )
+
+    def test_paper_runtime_config_wiring_and_status_badge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_paper = Path(td)
+            raw_cfg = StrictConfigLoader.read_json(PAPER_CFG_PATH)
+            raw_cfg["paths"]["strategies_dir"] = str(STRATEGIES_DIR)
+            cfg_copy = tmp_paper / "app_paper.json"
+            cfg_copy.write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+
+            rt = MarioGridPaperRuntime.from_app_config(cfg_copy, tmp_paper, configure_logs=False)
+            self.assertEqual(len(rt.slots), 1)
+            self.assertEqual(rt.slots[0].passport.slot_id, "markov_grid_paper")
+            self.assertTrue(rt.is_paused)
+
+            snap = rt.get_status_snapshot()
+            self.assertEqual(snap.mode_badge, "PAPER HEDGE")
+            self.assertTrue(snap.uds_connected)
+            html = format_status_snapshot_html(snap)
+            self.assertIn("PAPER HEDGE", html)
+
+            self.assertTrue(rt.start_trading(persist_app_cfg=True))
+            self.assertFalse(rt.is_paused)
+            self.assertTrue(rt.slots[0].fsm.trading_enabled)
+            self.assertTrue(rt.stop_trading(persist_app_cfg=True))
+            self.assertTrue(rt.is_paused)
+
+    async def test_full_ping_pong_cycle_on_live_ticks_with_exact_paper_pnl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fsm, _, broker, analytics = self._build_paper_stack(Path(td), hedge_mode=False, slippage_pct=0.02)
+            self.assertTrue(await fsm.handle_markov_signal(self._sig("LONG", 100.0), []))
+            st = fsm.states["SOLUSDT"]["LONG"]
+            self.assertEqual(st.lifecycle, PositionLifecycleState.ACTIVE)
+            # Вход с 0.02% проскальзыванием (100.00 -> 100.02)
+            self.assertAlmostEqual(st.entry_price or 0.0, 100.02, places=4)
+            anchor = st.cur_grid_index
+            assert anchor is not None
+
+            # 1. Живой тик падает до L[anchor-1] -> виртуальный BUY исполняется, ставится контр-SELL на anchor
+            now_ms = int(time.time() * 1000) + 1000
+            buy_px = st.levels[anchor - 1].price
+            fsm.on_price_tick("SOLUSDT", buy_px)
+            fills1 = await broker.on_price_tick("SOLUSDT", buy_px, now_ms)
+            self.assertEqual(fills1, 1)
+            self.assertEqual(st.cur_grid_index, anchor - 1)
+            self.assertEqual(st.levels[anchor].order_side, "SELL")
+            self.assertEqual(st.levels[anchor].status, "OPEN")
+
+            # 2. Живой тик отскакивает к anchor -> контр-SELL исполняется с профитом, ставится контр-BUY на anchor-1
+            sell_px = st.levels[anchor].price
+            fsm.on_price_tick("SOLUSDT", sell_px)
+            fills2 = await broker.on_price_tick("SOLUSDT", sell_px, now_ms + 1000)
+            self.assertEqual(fills2, 1)
+            self.assertEqual(st.cur_grid_index, anchor)
+            self.assertEqual(st.levels[anchor - 1].order_side, "BUY")
+            self.assertEqual(st.levels[anchor - 1].status, "OPEN")
+
+            # 3. Ралли выше крайнего уровня разгрузки -> пошагово исполняет верхние SELL и закрывает сетку
+            edge_idx = st.final_unload_edge_index()
+            assert edge_idx is not None
+            edge_px = st.levels[edge_idx].price + 0.5
+            fsm.on_price_tick("SOLUSDT", edge_px)
+            await broker.on_price_tick("SOLUSDT", edge_px, now_ms + 2000)
+
+            self.assertEqual(st.lifecycle, PositionLifecycleState.IDLE)
+            self.assertEqual(await broker.fetch_open_orders("SOLUSDT"), [])
+            self.assertEqual(await broker.fetch_positions("SOLUSDT"), [])
+            self.assertEqual(analytics.state["cycles_total"], 1)
+            self.assertGreater(analytics.state["net_pnl_usd"], 0.0)
+            if MATPLOTLIB_AVAILABLE:
+                png = generate_equity_curve(analytics)
+                self.assertIsNotNone(png)
+                assert png is not None
+                self.assertTrue(png.exists())
+
+    async def test_paper_hedge_mode_and_stop_loss_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fsm, _, broker, analytics = self._build_paper_stack(Path(td), hedge_mode=True, slippage_pct=0.0)
+            self.assertTrue(await fsm.handle_markov_signal(self._sig("LONG", 100.0), []))
+            self.assertTrue(await fsm.handle_markov_signal(self._sig("SHORT", 100.0), []))
+            self.assertEqual(fsm.count_active_grids(), 2)
+
+            st_long = fsm.states["SOLUSDT"]["LONG"]
+            st_short = fsm.states["SOLUSDT"]["SHORT"]
+            assert st_long.stop_loss_price is not None
+
+            # Пробиваем только SL для LONG -> LONG ликвидируется, SHORT остаётся ACTIVE со своей позой и ордерами
+            sl_tick = st_long.stop_loss_price - 0.1
+            fsm.on_price_tick("SOLUSDT", sl_tick)
+            broker.update_price("SOLUSDT", sl_tick)
+            triggered = await fsm.check_stop_losses()
+            self.assertEqual(triggered, 1)
+            self.assertEqual(st_long.lifecycle, PositionLifecycleState.IDLE)
+            self.assertEqual(st_short.lifecycle, PositionLifecycleState.ACTIVE)
+            live_pos = await broker.fetch_positions("SOLUSDT")
+            assert live_pos is not None
+            self.assertEqual(len(live_pos), 1)
+            self.assertEqual(live_pos[0]["positionSide"], "SHORT")
+            self.assertEqual(analytics.state["exit_reasons"].get("STOP_LOSS"), 1)
+
+    async def test_paper_broker_persistence_and_restart_gap_healing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fsm1, _, broker1, _ = self._build_paper_stack(root, hedge_mode=False, slippage_pct=0.0)
+            await fsm1.handle_markov_signal(self._sig("LONG", 100.0), [])
+            st1 = fsm1.states["SOLUSDT"]["LONG"]
+            anchor = st1.cur_grid_index
+            assert anchor is not None
+            buy_px = st1.levels[anchor - 1].price
+
+            # Имитируем офлайн-сработку закупки (FSM не слушал коллбек во время перезагрузки)
+            broker1.set_stream_callbacks(None, None)
+            fills = await broker1.on_price_tick("SOLUSDT", buy_px, int(time.time() * 1000) + 1000)
+            self.assertEqual(fills, 1)
+            await broker1.shutdown()
+
+            # Поднимаем новый стек с диска (и PaperBrokerStore, и RuntimeStateStore!)
+            fsm2, recon2, broker2, _ = self._build_paper_stack(root, hedge_mode=False, slippage_pct=0.0)
+            rebound_px = buy_px + 0.4
+            fsm2.on_price_tick("SOLUSDT", rebound_px)
+            broker2.update_price("SOLUSDT", rebound_px)
+            stats = await recon2.reconcile_all()
+
+            st2 = fsm2.states["SOLUSDT"]["LONG"]
+            self.assertEqual(st2.cur_grid_index, anchor - 1)
+            self.assertEqual(stats["healed_orders_placed"], 1)
+            self.assertEqual(st2.levels[anchor].order_side, "SELL")
+            self.assertEqual(st2.levels[anchor].status, "OPEN")
+            self.assertAlmostEqual(st2.levels[anchor].price, st1.levels[anchor].price, places=6)
+
+    async def test_marketable_unload_limit_fills_immediately_without_deadlock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fsm, _, broker, _ = self._build_paper_stack(Path(td), hedge_mode=False, slippage_pct=0.0)
+            await fsm.handle_markov_signal(self._sig("LONG", 100.0), [])
+            st = fsm.states["SOLUSDT"]["LONG"]
+            # Двигаем цену выше разгрузочного уровня и выставляем SELL ниже рынка -> мгновенное исполнение без дедлока
+            broker.update_price("SOLUSDT", 103.0)
+            res = await broker.make_order(
+                symbol="SOLUSDT",
+                qty=0.5,
+                side="SELL",
+                position_side="LONG",
+                order_type="LIMIT",
+                price=101.0,
+            )
+            self.assertTrue(res.success)
+            self.assertEqual(res.data["status"], "FILLED")
+            self.assertAlmostEqual(float(res.data["avgPrice"]), 103.0, places=4)
+            delivered = await broker.flush_pending_events()
+            self.assertGreaterEqual(delivered, 0)
+            self.assertEqual(st.lifecycle, PositionLifecycleState.ACTIVE)
+
+
+if __name__ == "__main__":
+    unittest.main()

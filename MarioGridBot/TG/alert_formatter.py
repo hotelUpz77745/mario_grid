@@ -54,7 +54,7 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
     run_badge = "⏸️ Paused" if snap.is_paused else "▶️ Running"
     price_ok = "🟢 Ready" if snap.price_ws_ready else "🟡 Connecting"
     lines: List[str] = [
-        "🕸 <b>MarioGrid Control Panel</b> (<code>LIVE HEDGE</code>)",
+        f"🕸 <b>MarioGrid Control Panel</b> (<code>{snap.mode_badge}</code>)",
         f"Статус торговли: <b>{run_badge}</b>",
         f"Price WS: <b>{price_ok}</b> | SL-лупа: <code>{snap.game_loop_interval_sec:.2f}s</code>",
     ]

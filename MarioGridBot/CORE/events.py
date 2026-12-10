@@ -132,3 +132,4 @@ class StatusSnapshot:
     equity_usd: float = 0.0
     max_open_grids: int = 0
     active_grids: List[ActiveGridBrief] = field(default_factory=list)
+    mode_badge: str = "LIVE HEDGE"
