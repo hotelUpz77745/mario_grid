@@ -354,9 +354,9 @@ def build_gen6_passports(base: StrategyPassport) -> Tuple[List[StrategyPassport]
 async def _run_generation(gen_num: int) -> None:
     bt_dir = Path(__file__).resolve().parent
     runner = TickBacktestRunner(bt_dir)
-    base_list = runner.build_passports(["markov_grid_arith_vpvr"])
+    base_list = runner.build_passports(["markov_grid_arith_vpvr_er25_hedge"])
     if not base_list:
-        raise RuntimeError("markov_grid_arith_vpvr passport not found")
+        raise RuntimeError("markov_grid_arith_vpvr_er25_hedge passport not found")
 
     if gen_num == 1:
         variants, prefix = build_gen1_passports(base_list[0])

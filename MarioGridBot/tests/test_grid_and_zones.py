@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import unittest
 from pathlib import Path
@@ -77,7 +78,7 @@ class TestGridAndZones(unittest.TestCase):
         self.assertLessEqual(vpvr["poc"], 111.0)
 
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_vpvr.json", "s1", self.slot_cfg
+            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "s1", self.slot_cfg
         )
         vpvr_resolver = ZoneRatioResolverFactory.create(passport.zone_ratio)
 
@@ -92,25 +93,21 @@ class TestGridAndZones(unittest.TestCase):
         self.assertGreater(res_s_top.unload_zone_ratio, res_s_bot.unload_zone_ratio)
 
         # Markov strength: сильный тренд даёт большую долю разгрузки, чем слабый
-        p_ms = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_markov_strength.json", "s2", self.slot_cfg
-        )
-        ms_res = ZoneRatioResolverFactory.create(p_ms.zone_ratio)
+        zr_ms = dataclasses.replace(passport.zone_ratio, mode="markov_strength")
+        ms_res = ZoneRatioResolverFactory.create(zr_ms)
         r_strong = ms_res.resolve("LONG", 105.0, self._sig("LONG", net_score=0.7, pers=0.9), bars)
         r_weak = ms_res.resolve("LONG", 105.0, self._sig("LONG", net_score=0.16, pers=0.5), bars)
         self.assertGreater(r_strong.unload_zone_ratio, r_weak.unload_zone_ratio)
 
         # Hybrid лежит строго в границах [min, max]
-        p_hyb = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_hybrid.json", "s3", self.slot_cfg
-        )
-        hyb_res = ZoneRatioResolverFactory.create(p_hyb.zone_ratio).resolve("LONG", 105.0, self._sig("LONG"), bars)
-        self.assertGreaterEqual(hyb_res.unload_zone_ratio, p_hyb.zone_ratio.min_unload_zone_ratio)
-        self.assertLessEqual(hyb_res.unload_zone_ratio, p_hyb.zone_ratio.max_unload_zone_ratio)
+        zr_hyb = dataclasses.replace(passport.zone_ratio, mode="hybrid")
+        hyb_res = ZoneRatioResolverFactory.create(zr_hyb).resolve("LONG", 105.0, self._sig("LONG"), bars)
+        self.assertGreaterEqual(hyb_res.unload_zone_ratio, zr_hyb.min_unload_zone_ratio)
+        self.assertLessEqual(hyb_res.unload_zone_ratio, zr_hyb.max_unload_zone_ratio)
 
     def test_arithmetic_builder_long_short_and_sl_gap(self) -> None:
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_static.json", "s1", self.slot_cfg
+            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "s1", self.slot_cfg
         )
         sizer = GridCapitalSizer(passport.sizing)
         builder = GridBuilderFactory.create(passport.grid, sizer, self.specs)
@@ -136,9 +133,10 @@ class TestGridAndZones(unittest.TestCase):
                 self.assertAlmostEqual(bp.initial_entry_qty, unload_cnt * bp.single_level_qty, places=6)
 
     def test_custom_fibonacci_builder_and_risk_parity_exact_math(self) -> None:
-        passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_fibo_custom.json", "s_fibo", self.slot_cfg
+        base = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "s_fibo", self.slot_cfg
         )
+        passport = dataclasses.replace(base, grid=dataclasses.replace(base.grid, mode="custom_json"))
         sizer = GridCapitalSizer(passport.sizing)
         builder = GridBuilderFactory.create(passport.grid, sizer, self.specs)
         validator = GridValidator(self.specs, min_notional_safety_ratio=0.05)
@@ -147,9 +145,9 @@ class TestGridAndZones(unittest.TestCase):
         self.assertIsNotNone(bp)
         assert bp is not None
         self.assertTrue(validator.validate(bp).ok)
-        # 4 acc + 1 anchor + 4 unload = 9 уровней
-        self.assertEqual(len(bp.levels), 9)
-        self.assertEqual(bp.anchor_index, 4)
+        # 3 acc + 1 anchor + 3 unload = 7 уровней (из блока custom_json паспорта)
+        self.assertEqual(len(bp.levels), 7)
+        self.assertEqual(bp.anchor_index, 3)
         # Проверяем точный убыток на SL при полном наборе всех закупочных уровней (~$25 риск)
         loss_at_sl = bp.initial_entry_qty * (bp.entry_price - bp.stop_loss_price)
         for lvl in bp.levels:
@@ -173,7 +171,7 @@ class TestGridAndZones(unittest.TestCase):
             risk_apply_multipliers=False,
         )
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_static.json", "s1", self.slot_cfg
+            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "s1", self.slot_cfg
         )
         builder = GridBuilderFactory.create(passport.grid, GridCapitalSizer(small_sizing), self.specs)
         validator = GridValidator(self.specs, min_notional_safety_ratio=0.05)

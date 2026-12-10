@@ -108,7 +108,7 @@
         "markov_grid_paper": {
             "enabled": true,
             "_desc_enabled": "Включение бумажного торгового слота",
-            "passport": "markov_grid_arith_hybrid.json",
+            "passport": "markov_grid_arith_vpvr_er25_hedge.json",
             "_desc_passport": "Имя файла паспорта стратегии из MarioGridBot/CFG/strategies/",
             "api_key_name": "PAPER",
             "_desc_api_key_name": "Виртуальный идентификатор аккаунта бумажного брокера (биржевые ключи не используются)",
@@ -136,12 +136,12 @@
                 "risk_parity_grid": {
                     "risk_per_trade_usd": 25.0,
                     "_desc_risk_per_trade_usd": "Фиксированный допустимый риск в USDT при полном наборе закупочной зоны до SL",
-                    "risk_per_trade_equity_pct": null,
-                    "_desc_risk_per_trade_equity_pct": "Опциональный автореинвест риска в процентах от equity (null = выключен)",
+                    "risk_per_trade_equity_pct": 2.5,
+                    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в процентах от текущего equity (2.5 = 2.5% от equity до SL сетки)",
                     "min_notional_usd": 150.0,
                     "_desc_min_notional_usd": "Минимальный защитный номинал 1 сетки в USDT",
-                    "max_notional_usd": 800.0,
-                    "_desc_max_notional_usd": "Максимальный защитный потолок номинала 1 сетки в USDT",
+                    "max_notional_usd": 1000.0,
+                    "_desc_max_notional_usd": "Максимальный защитный потолок номинала 1 сетки в USDT (1000.0 = сбалансированный профиль риска)",
                     "apply_signal_multipliers": true,
                     "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
                 }

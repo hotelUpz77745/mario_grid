@@ -100,7 +100,7 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
     async def test_jit_corridor_vs_raw_tick_by_tick_zero_dollar_parity(self) -> None:
         """Доказывает математически точный $0.000000 паритет между Numba коридорным сканером и полным RAW-прогоном."""
         runner = TickBacktestRunner(BT_DIR)
-        base_passport = runner.build_passports(["markov_grid_arith_static"])[0]
+        base_passport = runner.build_passports(["markov_grid_arith_vpvr_er25_hedge"])[0]
         passport = dataclasses.replace(base_passport, symbols=["SOLUSDT", "ADAUSDT"], hedge_mode=True)
         sim_cfg = SimExecutionConfig(0.0001, 0.0002, 0.0005, fill_on_touch=True, include_funding=True, qty_zero_epsilon=1e-8)
         specs = self._build_test_specs()
@@ -157,7 +157,7 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
     def test_precompiler_zero_lookahead_and_exact_markov_parity(self) -> None:
         """Доказывает 0 look-ahead: усечение будущих 15 дней не меняет ни одного сигнала первых 15 дней."""
         runner = TickBacktestRunner(BT_DIR)
-        markov_cfg = runner.build_passports(["markov_grid_arith_static"])[0].markov
+        markov_cfg = runner.build_passports(["markov_grid_arith_vpvr_er25_hedge"])[0].markov
         test_start = date_to_utc_start_ms("2026-06-08")
         warmup_start = test_start - 220 * DAY_MS
 
@@ -247,7 +247,7 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
         specs = self._build_test_specs()
         runner = TickBacktestRunner(BT_DIR)
         passport = dataclasses.replace(
-            runner.build_passports(["markov_grid_arith_static"])[0], symbols=["SOLUSDT"], hedge_mode=False
+            runner.build_passports(["markov_grid_arith_vpvr_er25_hedge"])[0], symbols=["SOLUSDT"], hedge_mode=False
         )
         with tempfile.TemporaryDirectory() as td:
             p_cfg = PaperBrokerConfig(0.0001, 0.0002, 0.0005, fill_on_touch=True)
@@ -360,7 +360,7 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
     async def test_jit_vs_raw_parity_with_sentinel_and_portfolio_risk_guard(self) -> None:
         """Доказывает $0.000000 паритет JIT vs RAW при включённых MarketSentinel(BTC) и PortfolioRiskGuard."""
         runner = TickBacktestRunner(BT_DIR)
-        base_p = runner.build_passports(["markov_grid_arith_vpvr"])[0]
+        base_p = runner.build_passports(["markov_grid_arith_vpvr_er25_hedge"])[0]
         pr_on = dataclasses.replace(base_p.portfolio_risk, enabled=True, max_same_side_grids=1, dd_throttle_enabled=True, funding_guard_enabled=True)
         ms_on = dataclasses.replace(base_p.market_sentinel, enabled=True, btc_sentiment_enabled=True, btc_ema_period=10)
         passport = dataclasses.replace(base_p, symbols=["SOLUSDT", "ADAUSDT"], hedge_mode=False, portfolio_risk=pr_on, market_sentinel=ms_on)

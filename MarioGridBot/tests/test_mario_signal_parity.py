@@ -277,7 +277,7 @@ class TestMarioSignalParity(unittest.IsolatedAsyncioTestCase):
         app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
         slot_cfg = app_cfg["active_strategies"]["markov_grid_main"]
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_vpvr.json", "test_slot", slot_cfg
+            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "test_slot", slot_cfg
         )
         # Используем фиксированный бюджет без обрезки min_notional, чтобы точно проверить произведение множителей
         sizing_fixed = dataclasses.replace(passport.sizing, mode="fixed", fixed_notional_usd=400.0, fixed_apply_multipliers=True)
@@ -340,9 +340,10 @@ class TestMarioSignalParity(unittest.IsolatedAsyncioTestCase):
         app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
         slot_cfg = app_cfg["active_strategies"]["markov_grid_main"]
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_vpvr.json", "s1", slot_cfg
+            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "s1", slot_cfg
         )
-        engine = MarkovSignalEngine(passport.markov, ["SOLUSDT"])
+        mk_with_vol = dataclasses.replace(passport.markov, target_atr_pct_ratio=0.02, vol_min_multiplier=0.35, vol_max_multiplier=1.25)
+        engine = MarkovSignalEngine(mk_with_vol, ["SOLUSDT"])
         ts = 1_700_000_000_000 - (1_700_000_000_000 % 86_400_000)
         px = 100.0
         vols: List[float] = []

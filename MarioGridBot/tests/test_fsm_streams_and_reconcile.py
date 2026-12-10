@@ -205,7 +205,7 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
         slot_cfg["symbols"] = ["SOLUSDT", "ADAUSDT"]
         slot_cfg["max_open_grids"] = max_open_grids
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_static.json", "test_slot", slot_cfg
+            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "test_slot", slot_cfg
         )
         passport = dataclasses.replace(passport, hedge_mode=hedge_mode)
 

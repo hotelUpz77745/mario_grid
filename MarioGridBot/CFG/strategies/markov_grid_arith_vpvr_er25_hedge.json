@@ -1,7 +1,7 @@
 {
     "_file": "MarioGridBot/CFG/strategies/markov_grid_arith_vpvr_er25_hedge.json",
     "_role": "Чемпион эволюционного отбора по Кальмару (ADR-012): Classic Ping-Pong + VPVR [35..75%] + ER(18)>=25% + hedge_mode=true + funding_guard (Calmar 7.58..8.01)",
-    "_desc_recommended_sizing": "Проверено на 597.9M реальных aggTrades (6M): (1) дефолтный sizing risk=2.5% / cap=$1200 -> $3,763.57 (+276.4%), MaxDD 36.47%, Calmar 7.58; (2) пик Кальмара risk=3.0% / cap=$1200 -> $3,839.22 (+283.9%), MaxDD 35.44%, Calmar 8.01; (3) мягкий риск risk=3.0% / cap=$800 -> $2,986.39 (+198.6%), MaxDD 27.69%, Calmar 7.17, PF 1.58.",
+    "_desc_recommended_sizing": "Проверено на 597.9M реальных aggTrades (6M): баланс в конфигах cap=$1000 -> $3,372-3,380 (+237-238%), MaxDD 33.0%, Calmar 7.16-7.21; cap=$1200 -> Calmar 7.58-8.01 (+276-284%, DD 35.4%); cap=$800 -> Calmar 7.17 (+198.6%, DD 27.7%). Полное описание в STRATEGY.md.",
     "strategy_id": "markov_grid_arith_vpvr_er25_hedge",
     "hedge_mode": true,
     "_desc_hedge_mode": "true = концептуальный хедж по монете (LONG+SHORT одновременно при развороте Маркова; доказан в Gen 2: Calmar 6.51 -> 6.62)",

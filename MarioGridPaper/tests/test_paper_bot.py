@@ -50,7 +50,7 @@ class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
         slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_paper"])
         slot_cfg["symbols"] = ["SOLUSDT"]
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_static.json", "paper_test_slot", slot_cfg
+            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "paper_test_slot", slot_cfg
         )
         passport = dataclasses.replace(passport, hedge_mode=hedge_mode)
 

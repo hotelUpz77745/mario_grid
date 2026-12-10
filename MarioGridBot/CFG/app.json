@@ -105,8 +105,8 @@
         "markov_grid_main": {
             "enabled": true,
             "_desc_enabled": "Включение данного торгового слота",
-            "passport": "markov_grid_arith_hybrid.json",
-            "_desc_passport": "Имя файла паспорта стратегии из CFG/strategies/ (arith_static | arith_markov_strength | arith_vpvr | arith_hybrid | fibo_custom)",
+            "passport": "markov_grid_arith_vpvr_er25_hedge.json",
+            "_desc_passport": "Имя файла паспорта стратегии из CFG/strategies/ (единственный боевой паспорт: markov_grid_arith_vpvr_er25_hedge.json)",
             "api_key_name": "API_KEY",
             "_desc_api_key_name": "Имя переменной API-ключа в корневом .env",
             "api_secret_name": "API_SECRET",
@@ -133,12 +133,12 @@
                 "risk_parity_grid": {
                     "risk_per_trade_usd": 25.0,
                     "_desc_risk_per_trade_usd": "Фиксированный допустимый риск в USDT при полном наборе закупочной зоны сетки до её SL (25.0 = 25 USDT; работает когда risk_per_trade_equity_pct = null)",
-                    "risk_per_trade_equity_pct": null,
-                    "_desc_risk_per_trade_equity_pct": "Опциональный автореинвест риска в процентах от текущего equity (null = выключен; например 2.5 = 2.5% от equity до SL сетки)",
+                    "risk_per_trade_equity_pct": 2.5,
+                    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в процентах от текущего equity (2.5 = 2.5% от equity до SL сетки; null = фиксированный risk_per_trade_usd)",
                     "min_notional_usd": 150.0,
                     "_desc_min_notional_usd": "Минимальный защитный номинал 1 сетки в USDT (150.0 = 150 USDT, чтобы каждый уровень проходил minNotional)",
-                    "max_notional_usd": 800.0,
-                    "_desc_max_notional_usd": "Максимальный защитный потолок номинала 1 сетки в USDT (800.0 = 800 USDT)",
+                    "max_notional_usd": 1000.0,
+                    "_desc_max_notional_usd": "Максимальный защитный потолок номинала 1 сетки в USDT (1000.0 = 1000 USDT, сбалансированный профиль риска)",
                     "apply_signal_multipliers": true,
                     "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
                 }

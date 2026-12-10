@@ -21,7 +21,7 @@ STRATEGIES_DIR = BOT_DIR / "CFG" / "strategies"
 
 
 class TestStrictConfigAndMarkov(unittest.TestCase):
-    def test_load_app_and_all_five_passports(self) -> None:
+    def test_load_app_and_champion_passport(self) -> None:
         app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
         bf_cfg = BinanceFuturesConfig.from_dict(app_cfg["binance_futures"])
         self.assertAlmostEqual(bf_cfg.taker_fee_rate, 0.0005, places=8)
@@ -29,37 +29,26 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
         self.assertAlmostEqual(bf_cfg.min_notional_safety_ratio, 0.05, places=8)
 
         slot_cfg = app_cfg["active_strategies"]["markov_grid_main"]
-        expected_passports = [
-            "markov_grid_arith_static.json",
-            "markov_grid_arith_markov_strength.json",
-            "markov_grid_arith_vpvr.json",
-            "markov_grid_arith_hybrid.json",
-            "markov_grid_fibo_custom.json",
-            "markov_grid_arith_vpvr_mario_r15.json",
-            "markov_grid_arith_vpvr_er25_hedge.json",
-        ]
-        for fname in expected_passports:
-            p = StrictConfigLoader.load_strategy_passport(STRATEGIES_DIR / fname, "test_slot", slot_cfg)
-            self.assertEqual(len(p.symbols), 14)
-            self.assertAlmostEqual(p.markov.min_edge_ratio, 0.15, places=8)
-            self.assertAlmostEqual(p.grid.arithmetic_step_ratio, 0.012, places=8)
-            self.assertEqual(p.sizing.mode, "risk_parity_grid")
-            self.assertEqual(p.market_sentinel.benchmark_symbol, "BTCUSDT")
-            if fname == "markov_grid_arith_vpvr_er25_hedge.json":
-                self.assertTrue(p.hedge_mode)
-                self.assertFalse(p.market_sentinel.enabled)
-                self.assertIsNone(p.markov.target_atr_pct_ratio)
-                self.assertAlmostEqual(p.markov.min_efficiency_ratio or 0.0, 0.25, places=8)
-                self.assertTrue(p.portfolio_risk.enabled)
-                self.assertTrue(p.portfolio_risk.funding_guard_enabled)
-                self.assertIsNone(p.portfolio_risk.max_same_side_grids)
-            else:
-                self.assertTrue(p.market_sentinel.enabled)
-            if fname == "markov_grid_arith_vpvr_mario_r15.json":
-                self.assertTrue(p.portfolio_risk.enabled)
-                self.assertEqual(p.portfolio_risk.max_same_side_grids, 5)
-                self.assertIsNone(p.portfolio_risk.max_portfolio_risk_ratio)
-                self.assertAlmostEqual(p.markov.vol_max_multiplier, 1.0, places=8)
+        json_files = sorted(p.name for p in STRATEGIES_DIR.glob("*.json"))
+        self.assertEqual(json_files, ["markov_grid_arith_vpvr_er25_hedge.json"])
+
+        p = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "test_slot", slot_cfg
+        )
+        self.assertEqual(len(p.symbols), 14)
+        self.assertTrue(p.hedge_mode)
+        self.assertAlmostEqual(p.markov.min_edge_ratio, 0.15, places=8)
+        self.assertAlmostEqual(p.markov.min_efficiency_ratio or 0.0, 0.25, places=8)
+        self.assertIsNone(p.markov.target_atr_pct_ratio)
+        self.assertAlmostEqual(p.grid.arithmetic_step_ratio, 0.012, places=8)
+        self.assertEqual(p.grid.arithmetic_total_intervals, 8)
+        self.assertTrue(p.grid.rebuy_on_unload_fill)
+        self.assertEqual(p.zone_ratio.mode, "vpvr_profile")
+        self.assertEqual(p.sizing.mode, "risk_parity_grid")
+        self.assertFalse(p.market_sentinel.enabled)
+        self.assertTrue(p.portfolio_risk.enabled)
+        self.assertTrue(p.portfolio_risk.funding_guard_enabled)
+        self.assertIsNone(p.portfolio_risk.max_same_side_grids)
 
     def test_missing_key_raises_key_error(self) -> None:
         app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
@@ -72,7 +61,7 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
         app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
         slot_cfg = app_cfg["active_strategies"]["markov_grid_main"]
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "markov_grid_arith_static.json", "slot1", slot_cfg
+            STRATEGIES_DIR / "markov_grid_arith_vpvr_er25_hedge.json", "slot1", slot_cfg
         )
         engine = MarkovSignalEngine(passport.markov, ["SOLUSDT"])
 
