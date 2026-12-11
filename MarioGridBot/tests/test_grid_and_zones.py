@@ -38,10 +38,16 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
         self.slot_cfg = self.app_cfg["active_strategies"]["markov_grid_main"]
         self.specs = _make_spec_manager()
 
-    def test_atr_builder_2x4_geometry_and_risk_parity_long_short(self) -> None:
-        passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "s1", self.slot_cfg
+    def _load_2x4_passport(self, **grid_overrides):
+        base = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "s1", self.slot_cfg
         )
+        kw = {"sl_atr_mult": 2.0, "tp_atr_mult": 4.0, "target_step_ratio": 0.01, "max_sl_span_ratio": 0.15}
+        kw.update(grid_overrides)
+        return dataclasses.replace(base, grid=dataclasses.replace(base.grid, **kw))
+
+    def test_atr_builder_2x4_geometry_and_risk_parity_long_short(self) -> None:
+        passport = self._load_2x4_passport()
         builder = GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), self.specs, 0.05)
         validator = GridValidator(self.specs, min_notional_safety_ratio=0.05)
 
@@ -71,9 +77,7 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
 
     def test_three_high_atr_cap_policies(self) -> None:
         # Экстремальный ATR = 12.0 при цене 100.0 -> raw SL = 24%, raw TP = 48%
-        p_cap = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "s_cap", self.slot_cfg
-        )
+        p_cap = self._load_2x4_passport(atr_cap_mode="cap_sl_pct", max_sl_span_ratio=0.15)
         bp_cap = GridBuilderFactory.create(p_cap.grid, GridCapitalSizer(p_cap.sizing), self.specs, 0.05).build(
             "SOLUSDT", "LONG", 100.0, 12.0, 1000.0, 1.0
         )
@@ -84,9 +88,7 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
 
         # auto_widen_step на ETH ($20 minNotional) с малым бюджетом $100 укрупняет шаг и проходит валидацию
         small_sz = SizingConfig("fixed", 100.0, False, 0.1, False, 10.0, None, 100.0, 200.0, False)
-        p_widen = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "atr_grid_widen_curpx_r3d.json", "s_w", self.slot_cfg
-        )
+        p_widen = self._load_2x4_passport(atr_cap_mode="auto_widen_step")
         bp_widen = GridBuilderFactory.create(p_widen.grid, GridCapitalSizer(small_sz), self.specs, 0.05).build(
             "ETHUSDT", "LONG", 3000.0, 300.0, 1000.0, 1.0
         )
@@ -96,9 +98,7 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
         self.assertLessEqual(len(bp_widen.levels) - 1, 5)
 
         # strict_skip на том же малом бюджете $100 не укрупняет шаг и отбраковывается GridValidator
-        p_strict = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "atr_grid_strict_curpx_r3d.json", "s_s", self.slot_cfg
-        )
+        p_strict = self._load_2x4_passport(atr_cap_mode="strict_skip")
         bp_strict = GridBuilderFactory.create(p_strict.grid, GridCapitalSizer(small_sz), self.specs, 0.05).build(
             "ETHUSDT", "LONG", 3000.0, 300.0, 1000.0, 1.0
         )
@@ -108,9 +108,7 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
         self.assertTrue(any("minNotional" in err for err in val_s.errors))
 
     def test_rebuilder_current_price_ratchet_and_risk_cap(self) -> None:
-        p_cur = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "s_cur", self.slot_cfg
-        )
+        p_cur = self._load_2x4_passport(rebuild_anchor_mode="current_price")
         builder = GridBuilderFactory.create(p_cur.grid, GridCapitalSizer(p_cur.sizing), self.specs, 0.05)
         rebuilder = GridRangeRebuilder(p_cur.grid, self.specs, 0.05, 1e-8)
 
@@ -148,9 +146,7 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
         self.assertAlmostEqual(plan_up.stop_loss_price, 104.0, places=2)
 
     def test_rebuilder_entry_price_mode_and_close_tp_sl(self) -> None:
-        p_ent = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "atr_grid_cap15_entry_r3d.json", "s_ent", self.slot_cfg
-        )
+        p_ent = self._load_2x4_passport(rebuild_anchor_mode="entry_price")
         builder = GridBuilderFactory.create(p_ent.grid, GridCapitalSizer(p_ent.sizing), self.specs, 0.05)
         rebuilder = GridRangeRebuilder(p_ent.grid, self.specs, 0.05, 1e-8)
 

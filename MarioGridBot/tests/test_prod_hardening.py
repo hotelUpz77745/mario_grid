@@ -86,7 +86,7 @@ class TestProductionHardening(unittest.IsolatedAsyncioTestCase):
         slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_main"])
         slot_cfg["symbols"] = ["SOLUSDT"]
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "hardening_slot", slot_cfg
+            STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "hardening_slot", slot_cfg
         )
         specs = SpecManager(
             specs_cfg={"SOLUSDT": {"tick_size": "0.01", "step_size": "0.01", "min_qty": "0.01", "min_notional_usd": 5.0}}

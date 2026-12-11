@@ -30,19 +30,10 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
 
         slot_cfg = app_cfg["active_strategies"]["markov_grid_main"]
         json_files = sorted(p.name for p in STRATEGIES_DIR.glob("*.json"))
-        self.assertEqual(
-            json_files,
-            [
-                "atr_grid_5x30_curpx_r3d.json",
-                "atr_grid_cap15_curpx_r3d.json",
-                "atr_grid_cap15_entry_r3d.json",
-                "atr_grid_strict_curpx_r3d.json",
-                "atr_grid_widen_curpx_r3d.json",
-            ],
-        )
+        self.assertEqual(json_files, ["atr_grid_5x30_curpx_r3d.json"])
 
         p = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "test_slot", slot_cfg
+            STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "test_slot", slot_cfg
         )
         self.assertEqual(len(p.symbols), 14)
         self.assertTrue(p.hedge_mode)
@@ -50,11 +41,11 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
         self.assertAlmostEqual(p.markov.min_efficiency_ratio or 0.0, 0.25, places=8)
         self.assertIsNone(p.markov.target_atr_pct_ratio)
         self.assertEqual(p.grid.mode, "atr_range")
-        self.assertAlmostEqual(p.grid.sl_atr_mult, 2.0, places=8)
-        self.assertAlmostEqual(p.grid.tp_atr_mult, 4.0, places=8)
-        self.assertAlmostEqual(p.grid.target_step_ratio, 0.01, places=8)
+        self.assertAlmostEqual(p.grid.sl_atr_mult, 5.0, places=8)
+        self.assertAlmostEqual(p.grid.tp_atr_mult, 30.0, places=8)
+        self.assertAlmostEqual(p.grid.target_step_ratio, 0.02, places=8)
         self.assertEqual(p.grid.atr_cap_mode, "cap_sl_pct")
-        self.assertAlmostEqual(p.grid.max_sl_span_ratio, 0.15, places=8)
+        self.assertAlmostEqual(p.grid.max_sl_span_ratio, 0.30, places=8)
         self.assertEqual(p.grid.rebuild_interval_days, 3)
         self.assertEqual(p.grid.rebuild_anchor_mode, "current_price")
         self.assertTrue(p.grid.sl_ratchet_only)
@@ -76,7 +67,7 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
         app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
         slot_cfg = app_cfg["active_strategies"]["markov_grid_main"]
         passport = StrictConfigLoader.load_strategy_passport(
-            STRATEGIES_DIR / "atr_grid_cap15_curpx_r3d.json", "slot1", slot_cfg
+            STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "slot1", slot_cfg
         )
         engine = MarkovSignalEngine(passport.markov, ["SOLUSDT"])
 

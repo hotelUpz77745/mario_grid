@@ -235,98 +235,93 @@ def load_warmup_4h_graceful(
 
 
 def load_mario_5y_benchmarks(mario_reports_dir: Path | str) -> List[Dict[str, Any]]:
-    """Загружает эталонные 5-летние метрики Mario (2021-11-01..2026-11-18, $1k start, 14 монет)."""
+    """Загружает эталонные 5Y метрики единственного бумажного Mario (v3_ratchet5_1h из trailing_refinement_v3.json)."""
     rdir = Path(mario_reports_dir)
     out: List[Dict[str, Any]] = []
-
-    def _pack(name: str, rec: Dict[str, Any], neg_fees: bool = False) -> Dict[str, Any]:
-        return {
-            "name": name, "end_equity_usd": float(rec["end_equity_usd"]), "net_pnl_usd": float(rec["net_pnl_usd"]),
-            "roi_pct": float(rec["roi_pct"]), "max_dd_pct": float(rec["max_dd_pct"]), "min_equity_usd": float(rec["min_equity_usd"]),
-            "trades": int(rec["trades"]), "wr_pct": float(rec["wr_pct"]), "pf": float(rec["pf"]),
-            "fees_usd": (-abs(float(rec["fees_usd"])) if neg_fees else float(rec["fees_usd"])),
-            "funding_usd": float(rec["funding_usd"]), "avg_trade_pnl_usd": float(rec.get("avg_trade_pnl_usd", 0.0)),
-            "avg_trade_roi_pct": float(rec.get("avg_trade_roi_pct", 0.0)), "hold_avg_h": float(rec.get("hold_avg_h", 0.0)),
-            "positive_months": str(rec["positive_months"]), "by_yr": dict(rec.get("by_yr", {})),
-        }
-
-    a_path = rdir / "alpha14_final_metrics.json"
-    if a_path.exists():
-        rec = json.loads(a_path.read_text(encoding="utf-8")).get("5y_1k", {})
-        if rec:
-            out.append(_pack("Mario Alpha14 R15 (5Y, risk 1.5%)", rec, neg_fees=True))
-    ev_path = rdir / "exit_variants_3passports_study.json"
-    if ev_path.exists():
-        variants = json.loads(ev_path.read_text(encoding="utf-8")).get("variants", {})
-        for key, label in (("V2_PROFIT_TRAIL10", "Mario V2_PROFIT_TRAIL10 (5Y, reinv 12%)"), ("BASE", "Mario BASE (5Y, reinv 12%)")):
-            rec = variants.get(key, {}).get("5y", {})
-            if rec:
-                out.append(_pack(label, rec))
+    v3_path = rdir / "trailing_refinement_v3.json"
+    if not v3_path.exists():
+        return out
+    data = json.loads(v3_path.read_text(encoding="utf-8"))
+    wanted = {
+        "RP_FIX_$25_m1": "Mario v3_ratchet5_1h (Paper: RP $25 fix, cap $700)",
+        "RP_EQ_2.0%_m1": "Mario v3_ratchet5_1h (Comp: RP 2.0% eq)",
+        "REINV_12%": "Mario v3_ratchet5_1h (Reinv 12%)",
+    }
+    for row in data.get("sizing_matrix", []):
+        sz_key = str(row.get("sizing", ""))
+        if sz_key not in wanted or "5y" not in row:
+            continue
+        rec = row["5y"]
+        trades = max(1, int(rec["trades"]))
+        net_pnl = float(rec["net_pnl"])
+        out.append({
+            "name": wanted[sz_key],
+            "end_equity_usd": float(rec["end_eq"]),
+            "net_pnl_usd": net_pnl,
+            "roi_pct": float(rec["roi_pct"]),
+            "max_dd_pct": float(rec["max_dd_pct"]),
+            "min_equity_usd": float(rec["min_eq"]),
+            "trades": int(rec["trades"]),
+            "wr_pct": float(rec["wr_pct"]),
+            "pf": float(rec["pf"]),
+            "fees_usd": 0.0,
+            "funding_usd": float(rec.get("funding", 0.0)),
+            "avg_trade_pnl_usd": round(net_pnl / trades, 2),
+            "avg_trade_roi_pct": 0.0,
+            "hold_avg_h": round(float(rec.get("avg_hold_d", 0.0)) * 24.0, 1),
+            "positive_months": "—",
+            "by_yr": {},
+        })
     return out
 
 
 def build_5y_atr_variants(runner: TickBacktestRunner, study_round: int) -> List[StrategyPassport]:
-    """Строит набор вариантов для 5Y ATR-исследования (Mario-scale risk=1.5% без потолка для честного сравнения)."""
-    p_map = {p.strategy_id: p for p in runner.build_passports()}
-    base = p_map["atr_grid_cap15_curpx_r3d"]
+    """Строит набор вариантов от единственного паспорта-чемпиона atr_grid_5x30_curpx_r3d."""
+    base = runner.build_passports()[0]
     sz_r15 = dataclasses.replace(
         base.sizing, mode="risk_parity_grid", risk_per_trade_equity_ratio=0.015,
         risk_min_notional_usd=60.0, risk_max_notional_usd=1_000_000.0, risk_apply_multipliers=True,
     )
-
-    if study_round == 1:
-        specs = [
-            ("R1_cap15_curpx_r3d", p_map["atr_grid_cap15_curpx_r3d"]),
-            ("R1_cap15_entry_r3d", p_map["atr_grid_cap15_entry_r3d"]),
-            ("R1_widen_curpx_r3d", p_map["atr_grid_widen_curpx_r3d"]),
-            ("R1_strict_curpx_r3d", p_map["atr_grid_strict_curpx_r3d"]),
-            ("R1_cap20_curpx_r3d", dataclasses.replace(base, grid=dataclasses.replace(base.grid, max_sl_span_ratio=0.20))),
-            ("R1_cap15_no_rebuild", dataclasses.replace(base, grid=dataclasses.replace(base.grid, rebuild_interval_days=None))),
-            ("R1_cap15_noratchet", dataclasses.replace(base, grid=dataclasses.replace(base.grid, sl_ratchet_only=False))),
-        ]
-        return [dataclasses.replace(p, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz_r15) for sid, p in specs]
-
-    if study_round == 2:
-        ms_on = dataclasses.replace(base.market_sentinel, enabled=True)
-        g = base.grid
-        r2_specs = [
-            ("R2_4x8_r3d_s15", dataclasses.replace(g, sl_atr_mult=4.0, tp_atr_mult=8.0, target_step_ratio=0.015, max_sl_span_ratio=0.25), base.market_sentinel),
-            ("R2_4x12_r3d_s15", dataclasses.replace(g, sl_atr_mult=4.0, tp_atr_mult=12.0, target_step_ratio=0.015, max_sl_span_ratio=0.25), base.market_sentinel),
-            ("R2_5x15_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=15.0, target_step_ratio=0.020, max_sl_span_ratio=0.30), base.market_sentinel),
-            ("R2_5x20_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=20.0, target_step_ratio=0.020, max_sl_span_ratio=0.30), base.market_sentinel),
-            ("R2_6x18_r3d_s20", dataclasses.replace(g, sl_atr_mult=6.0, tp_atr_mult=18.0, target_step_ratio=0.020, max_sl_span_ratio=0.35), base.market_sentinel),
-            ("R2_5x15_noreb_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=15.0, target_step_ratio=0.020, max_sl_span_ratio=0.30, rebuild_interval_days=None), base.market_sentinel),
-            ("R2_5x15_oneway_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=15.0, target_step_ratio=0.020, max_sl_span_ratio=0.30, rebuy_on_unload_fill=False), base.market_sentinel),
-            ("R2_5x15_r7d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=15.0, target_step_ratio=0.020, max_sl_span_ratio=0.30, rebuild_interval_days=7), base.market_sentinel),
-            ("R2_5x15_r3d_btcON", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=15.0, target_step_ratio=0.020, max_sl_span_ratio=0.30), ms_on),
-        ]
-        return [
-            dataclasses.replace(base, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz_r15, grid=gr, market_sentinel=ms)
-            for sid, gr, ms in r2_specs
-        ]
-
-    if study_round == 3:
-        g = base.grid
-        r3_specs = [
-            ("R3_5x20_r3d_s10", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=20.0, target_step_ratio=0.010, max_sl_span_ratio=0.30)),
-            ("R3_5x20_r3d_s15", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=20.0, target_step_ratio=0.015, max_sl_span_ratio=0.30)),
-            ("R3_5x25_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=25.0, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
-            ("R3_5x30_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=30.0, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
-            ("R3_45x225_r3d_s20", dataclasses.replace(g, sl_atr_mult=4.5, tp_atr_mult=22.5, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
-            ("R3_5x25_r3d_s25", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=25.0, target_step_ratio=0.025, max_sl_span_ratio=0.30)),
-            ("R3_5x25_r4d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=25.0, target_step_ratio=0.020, max_sl_span_ratio=0.30, rebuild_interval_days=4)),
-        ]
-        return [dataclasses.replace(base, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz_r15, grid=gr) for sid, gr in r3_specs]
-
-    # Round 4: Финалисты для строгого IS (3Y) / OOS (2Y) сплита (+ контроль One-Way на 5:30)
     g = base.grid
-    r4_specs = [
-        ("F_5x20_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=20.0, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
-        ("F_5x25_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=25.0, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
-        ("F_5x30_r3d_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=30.0, target_step_ratio=0.020, max_sl_span_ratio=0.30)),
-        ("F_5x30_oneway_s20", dataclasses.replace(g, sl_atr_mult=5.0, tp_atr_mult=30.0, target_step_ratio=0.020, max_sl_span_ratio=0.30, rebuy_on_unload_fill=False)),
+    if study_round == 1:
+        g24 = dataclasses.replace(g, sl_atr_mult=2.0, tp_atr_mult=4.0, target_step_ratio=0.01, max_sl_span_ratio=0.15)
+        specs = [
+            ("R1_cap15_curpx_r3d", g24),
+            ("R1_cap15_entry_r3d", dataclasses.replace(g24, rebuild_anchor_mode="entry_price")),
+            ("R1_widen_curpx_r3d", dataclasses.replace(g24, atr_cap_mode="auto_widen_step")),
+            ("R1_strict_curpx_r3d", dataclasses.replace(g24, atr_cap_mode="strict_skip")),
+            ("R1_cap20_curpx_r3d", dataclasses.replace(g24, max_sl_span_ratio=0.20)),
+            ("R1_cap15_no_rebuild", dataclasses.replace(g24, rebuild_interval_days=None)),
+            ("R1_cap15_noratchet", dataclasses.replace(g24, sl_ratchet_only=False)),
+        ]
+        return [dataclasses.replace(base, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz_r15, grid=gr) for sid, gr in specs]
+    if study_round == 4:
+        r4 = [
+            ("F_5x20_r3d_s20", dataclasses.replace(g, tp_atr_mult=20.0)),
+            ("F_5x25_r3d_s20", dataclasses.replace(g, tp_atr_mult=25.0)),
+            ("F_5x30_r3d_s20", g),
+            ("F_5x30_oneway_s20", dataclasses.replace(g, rebuy_on_unload_fill=False)),
+        ]
+        return [dataclasses.replace(base, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz_r15, grid=gr) for sid, gr in r4]
+
+    # По умолчанию (Round 5): ребилд-каденс лидера 5:30 (2d/3d/5d/7d) + сравнение в лоб с Mario Paper (RP $25 fix) и Live
+    sz_fix25 = dataclasses.replace(
+        base.sizing, mode="risk_parity_grid", risk_per_trade_usd=25.0, risk_per_trade_equity_ratio=None,
+        risk_min_notional_usd=100.0, risk_max_notional_usd=700.0, risk_apply_multipliers=True,
+    )
+    sz_live = dataclasses.replace(
+        base.sizing, mode="risk_parity_grid", risk_per_trade_usd=25.0, risk_per_trade_equity_ratio=0.025,
+        risk_min_notional_usd=150.0, risk_max_notional_usd=1000.0, risk_apply_multipliers=True,
+    )
+    r5 = [
+        ("L_5x30_r2d_comp15", dataclasses.replace(g, rebuild_interval_days=2), sz_r15),
+        ("L_5x30_r3d_comp15", dataclasses.replace(g, rebuild_interval_days=3), sz_r15),
+        ("L_5x30_r5d_comp15", dataclasses.replace(g, rebuild_interval_days=5), sz_r15),
+        ("L_5x30_r7d_comp15", dataclasses.replace(g, rebuild_interval_days=7), sz_r15),
+        ("L_5x30_r3d_RP25fix_c700", dataclasses.replace(g, rebuild_interval_days=3), sz_fix25),
+        ("L_5x30_r3d_live_c1000", dataclasses.replace(g, rebuild_interval_days=3), sz_live),
     ]
-    return [dataclasses.replace(base, slot_id=f"5y_{sid}", strategy_id=sid, sizing=sz_r15, grid=gr) for sid, gr in r4_specs]
+    return [dataclasses.replace(base, slot_id=f"5y_{sid}", strategy_id=sid, grid=gr, sizing=sz) for sid, gr, sz in r5]
 
 
 def _yearly_pnl_from_monthly(monthly: Dict[str, float]) -> Dict[str, float]:
