@@ -112,6 +112,35 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
         self.assertGreaterEqual(long_signals[0].net_score_ratio, passport.markov.min_edge_ratio)
         self.assertLessEqual(short_signals[-1].net_score_ratio, -passport.markov.min_edge_ratio)
 
+    def test_tier2_slot_loads_same_champion_passport_with_zero_symbol_overlap(self) -> None:
+        app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
+        paper_cfg_path = BOT_DIR.parent / "MarioGridPaper" / "CFG" / "app_paper.json"
+        paper_cfg = StrictConfigLoader.read_json(paper_cfg_path)
+
+        main_slot = app_cfg["active_strategies"]["markov_grid_main"]
+        tier2_slot = app_cfg["active_strategies"]["markov_grid_tier2"]
+        paper_tier2_slot = paper_cfg["active_strategies"]["markov_grid_paper_tier2"]
+
+        self.assertEqual(tier2_slot["passport"], main_slot["passport"])
+        self.assertEqual(paper_tier2_slot["passport"], main_slot["passport"])
+
+        p_main = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / str(main_slot["passport"]), "markov_grid_main", main_slot
+        )
+        p_tier2 = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / str(tier2_slot["passport"]), "markov_grid_tier2", tier2_slot
+        )
+        p_paper_t2 = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / str(paper_tier2_slot["passport"]), "markov_grid_paper_tier2", paper_tier2_slot
+        )
+
+        self.assertEqual(len(p_tier2.symbols), 18)
+        self.assertEqual(p_tier2.symbols, p_paper_t2.symbols)
+        self.assertEqual(set(p_main.symbols) & set(p_tier2.symbols), set())
+        self.assertAlmostEqual(p_tier2.sizing.risk_per_trade_equity_ratio or 0.0, 0.012, places=8)
+        self.assertAlmostEqual(p_tier2.sizing.risk_min_notional_usd, 60.0, places=8)
+        self.assertEqual(p_tier2.max_open_grids, 10)
+
 
 if __name__ == "__main__":
     unittest.main()

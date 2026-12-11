@@ -162,6 +162,68 @@
                 "LINKUSDT",
                 "XLMUSDT"
             ]
+        },
+        "markov_grid_paper_tier2": {
+            "enabled": false,
+            "_desc_enabled": "Второй готовый бумажный слот на пуле Binance Rank #20-#40 (переключить на true для параллельного paper-прогона без пересечений с Mario14)",
+            "passport": "atr_grid_5x30_curpx_r3d.json",
+            "_desc_passport": "Тот же паспорт 5Y чемпиона atr_grid_5x30_curpx_r3d.json с калиброванным A/B риск-профилем ADR-015",
+            "api_key_name": "PAPER_TIER2",
+            "_desc_api_key_name": "Виртуальный идентификатор аккаунта бумажного брокера Tier-2",
+            "api_secret_name": "PAPER_TIER2",
+            "_desc_api_secret_name": "Виртуальный идентификатор секрета бумажного брокера Tier-2",
+            "start_balance_usd": 1000.0,
+            "_desc_start_balance_usd": "Стартовый расчётный капитал Tier-2 бумажного слота в USDT",
+            "max_open_grids": 10,
+            "_desc_max_open_grids": "Максимум одновременно активных бумажных сеток Tier-2 слота",
+            "sizing": {
+                "mode": "risk_parity_grid",
+                "_desc_mode": "Режим бюджета на 1 сетку: 'fixed' | 'reinvest' | 'risk_parity_grid'",
+                "fixed": {
+                    "notional_usd": 200.0,
+                    "_desc_notional_usd": "Фиксированный общий номинальный бюджет одной сетки в USDT",
+                    "apply_signal_multipliers": true,
+                    "_desc_apply_signal_multipliers": "true = умножать базовый бюджет на confidence_multiplier Маркова"
+                },
+                "reinvest": {
+                    "notional_equity_pct": 18.0,
+                    "_desc_notional_equity_pct": "Общий номинальный бюджет 1 сетки в процентах от текущего equity",
+                    "apply_signal_multipliers": true,
+                    "_desc_apply_signal_multipliers": "true = умножать базовый бюджет на confidence_multiplier Маркова"
+                },
+                "risk_parity_grid": {
+                    "risk_per_trade_usd": 15.0,
+                    "_desc_risk_per_trade_usd": "Фикс-риск 15 USDT для Tier-2 (при risk_per_trade_equity_pct = null)",
+                    "risk_per_trade_equity_pct": 1.2,
+                    "_desc_risk_per_trade_equity_pct": "A/B оптимум ADR-015 для Rank #20-#40: 1.2% от equity до SL сетки",
+                    "min_notional_usd": 60.0,
+                    "_desc_min_notional_usd": "Сниженный нижний порог 60 USDT для корректного risk-parity на просадках",
+                    "max_notional_usd": 1000.0,
+                    "_desc_max_notional_usd": "Максимальный защитный потолок номинала 1 сетки в USDT",
+                    "apply_signal_multipliers": true,
+                    "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
+                }
+            },
+            "symbols": [
+                "NEARUSDT",
+                "LTCUSDT",
+                "TAOUSDT",
+                "QNTUSDT",
+                "1000PEPEUSDT",
+                "AAVEUSDT",
+                "ENAUSDT",
+                "ONDOUSDT",
+                "DOTUSDT",
+                "ALGOUSDT",
+                "ICPUSDT",
+                "WLDUSDT",
+                "ETCUSDT",
+                "ARBUSDT",
+                "JUPUSDT",
+                "ATOMUSDT",
+                "INJUSDT",
+                "FILUSDT"
+            ]
         }
     }
 }

@@ -77,6 +77,9 @@
 
 - **6M по сырым `aggTrades` (`2026-06-08 .. 2026-12-08`, `497.1M` трейдов):** `app.json (RP 2.5%, cap \$1k)` = **`\$3,138.69` (`+213.9%`, `MaxDD 38.4%`, `PF 3.01`)** vs `Mario14` `\$2,637.56`; `RP 1.5% eq (c=10)` = **`\$2,592.17` (`+159.2%`, `MaxDD 22.5%`, `Calmar 7.08`, `PF 3.72`)**; `RP 1.5% eq (c=15)` = **`\$3,065.58` (`+206.6%`, `MaxDD 30.3%`, `PF 3.34`)**; `16/18` монет в плюсе (лидеры `ARBUSDT +\$406`, `FILUSDT +\$330`, `NEARUSDT +\$274`).
 - **5Y (`2021-11-01 .. 2026-12-08`, `1m-4pt`):** `M14_RP15_c10` = **`\$29,223.54` (`+2,822.3%`, `DD 43.5%`, `PF 1.68`)** против `T2_18_fix25` `\$4,667.69` (`+366.8%`, `DD 74.1%`, `PF 1.27`), `T2_18_RP15_c10` `\$3,704.46` (`+270.4%`, `DD 66.2%`, `PF 1.29`), `T2_18_live25` `\$3,455.10` (`DD 83.7%`) и `TIER2_CLASSIC17_5Y` `\$1,409.12` (`RP15`) / `\$0.00` (`live25`). Подробности в [`alt_pool_5y.md`](file:///C:/Users/user/Desktop/My_Pro/HP_EliteBook_735_old/MY/MarioGrid/MarioGridBacktest/REPORTS/alt_pool_5y.md) и [`alt_pool_6m.md`](file:///C:/Users/user/Desktop/My_Pro/HP_EliteBook_735_old/MY/MarioGrid/MarioGridBacktest/REPORTS/alt_pool_6m.md).
+- **A/B калибровка слота `markov_grid_tier2` ([`tier2_ab_study.md`](file:///C:/Users/user/Desktop/My_Pro/HP_EliteBook_735_old/MY/MarioGrid/MarioGridBacktest/REPORTS/tier2_ab_study.md)):**
+  - Лучший баланс без исключения монет (`T2_18_RP12_c10`: `RP 1.2% eq`, `min \$60`, `c=10`): `5Y \$3,916.61` (`DD 53.6%`, `Calmar 5.45`, `PF 1.37`, `IS +1.4%`, `OOS +238.9% / 29.5%`) и `6M aggTrades \$2,161.04` (`+116.1%`, `DD 18.3%`, `PF 3.31`). Консервативный аналог с фильтром `-ICP/-QNT/-JUP` (`T2_15F_RP10_c8`, `1.0%`, `c=8`): `5Y DD 40.8% / PF 1.43`, `6M +84.2% / DD 13.8% / PF 3.84`.
+  - Готовый второй слот вынесен в `active_strategies` (`markov_grid_tier2` в `app.json` и `markov_grid_paper_tier2` в `app_paper.json`, `enabled: false`, тот же паспорт `atr_grid_5x30_curpx_r3d.json`).
 
 ---
 
