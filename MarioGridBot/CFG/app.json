@@ -131,14 +131,14 @@
                     "_desc_apply_signal_multipliers": "true = умножать базовый бюджет на confidence_multiplier Маркова"
                 },
                 "risk_parity_grid": {
-                    "risk_per_trade_usd": 25.0,
-                    "_desc_risk_per_trade_usd": "Фиксированный допустимый риск в USDT при полном наборе закупочной зоны сетки до её SL (25.0 = 25 USDT; работает когда risk_per_trade_equity_pct = null)",
-                    "risk_per_trade_equity_pct": 2.5,
-                    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в процентах от текущего equity (2.5 = 2.5% от equity до SL сетки; null = фиксированный risk_per_trade_usd)",
-                    "min_notional_usd": 150.0,
-                    "_desc_min_notional_usd": "Минимальный защитный номинал 1 сетки в USDT (150.0 = 150 USDT, чтобы каждый уровень проходил minNotional)",
-                    "max_notional_usd": 1000.0,
-                    "_desc_max_notional_usd": "Максимальный защитный потолок номинала 1 сетки в USDT (1000.0 = 1000 USDT, сбалансированный профиль риска)",
+                    "risk_per_trade_usd": 15.0,
+                    "_desc_risk_per_trade_usd": "Фоллбек фиксированного риска до SL в USDT при полном наборе закупочной зоны (15.0 = 15 USDT; работает когда risk_per_trade_equity_pct = null)",
+                    "risk_per_trade_equity_pct": 1.5,
+                    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от equity (1.5 = 1.5% -> $15 на $1,000; 5Y чемпион T1_14_RP15_nocap_c10 ADR-016/018: $29,223.54, DD 43.46%, GeomC 2.16, PF 1.68)",
+                    "min_notional_usd": 60.0,
+                    "_desc_min_notional_usd": "Минимальный защитный номинал 1 сетки в USDT (60.0 = 60 USDT; защищает от перегруза риска на просадке)",
+                    "max_notional_usd": 1000000.0,
+                    "_desc_max_notional_usd": "Верхний потолок номинала 1 сетки в USDT (1000000.0 = без искусственного $1k потолка, мешающего росту в OOS)",
                     "apply_signal_multipliers": true,
                     "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
                 }

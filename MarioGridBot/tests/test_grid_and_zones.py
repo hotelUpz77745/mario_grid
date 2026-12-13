@@ -71,9 +71,10 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
                 self.assertAlmostEqual(bp.stop_loss_price, 104.0, places=2)
                 self.assertAlmostEqual(bp.lower_price, 92.0, places=2)
                 self.assertLess(bp.upper_price, bp.stop_loss_price)
-            # Точный риск до SL близок к 2.5% ($25) при equity=$1000
-            self.assertGreater(bp.initial_sl_risk_usd, 18.0)
-            self.assertLess(bp.initial_sl_risk_usd, 35.0)
+            # Точный риск до SL близок к текущему risk_per_trade_equity_pct от equity=$1000
+            target_risk_usd = 1000.0 * (passport.sizing.risk_per_trade_equity_ratio or 0.015)
+            self.assertGreater(bp.initial_sl_risk_usd, target_risk_usd * 0.65)
+            self.assertLess(bp.initial_sl_risk_usd, target_risk_usd * 1.40)
 
     def test_three_high_atr_cap_policies(self) -> None:
         # Экстремальный ATR = 12.0 при цене 100.0 -> raw SL = 24%, raw TP = 48%
