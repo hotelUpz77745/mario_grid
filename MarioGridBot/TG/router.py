@@ -22,6 +22,20 @@ from MarioGridBot.TG.keyboards import (
 from MarioGridBot.TG.log_export_service import LogExportService
 
 
+_START_TEXTS = frozenset({"▶ start", "start", "старт"})
+_STOP_TEXTS = frozenset({"⏸ stop", "stop", "стоп"})
+_STATUS_TEXTS = frozenset({"ℹ status", "status", "статус"})
+_ANALYTICS_TEXTS = frozenset({"📊 analytics", "analytics", "аналитика"})
+_LOGS_TEXTS = frozenset({"📜 logs", "logs", "логи"})
+
+
+def _norm_tg_btn(text: str | None) -> str:
+    """Нормализует текст кнопки/команды Telegram (убирает variation selector U+FE0F и лишние пробелы)."""
+    if not text:
+        return ""
+    return " ".join(str(text).replace("\ufe0f", "").strip().lower().split())
+
+
 class MarioGridTelegramRouter:
     """
     Чистый View-роутер панели управления MarioGridBot (работает строго через RuntimeControlPort):
@@ -41,13 +55,15 @@ class MarioGridTelegramRouter:
         r.message(Command("start"))(self.on_status)
         r.message(Command("help"))(self.on_status)
         r.message(Command("status"))(self.on_status)
+        r.message(Command("run", "go"))(self.on_start_trading)
+        r.message(Command("stop"))(self.on_stop_trading)
         r.message(Command("analytics"))(self.on_analytics)
         r.message(Command("logs"))(self.on_logs)
-        r.message(F.text == "▶️ Start")(self.on_start_trading)
-        r.message(F.text == "⏸️ Stop")(self.on_stop_trading)
-        r.message(F.text == "ℹ️ Status")(self.on_status)
-        r.message(F.text == "📊 Analytics")(self.on_analytics)
-        r.message(F.text == "📜 Logs")(self.on_logs)
+        r.message(F.text.func(lambda t: _norm_tg_btn(t) in _START_TEXTS))(self.on_start_trading)
+        r.message(F.text.func(lambda t: _norm_tg_btn(t) in _STOP_TEXTS))(self.on_stop_trading)
+        r.message(F.text.func(lambda t: _norm_tg_btn(t) in _STATUS_TEXTS))(self.on_status)
+        r.message(F.text.func(lambda t: _norm_tg_btn(t) in _ANALYTICS_TEXTS))(self.on_analytics)
+        r.message(F.text.func(lambda t: _norm_tg_btn(t) in _LOGS_TEXTS))(self.on_logs)
         r.callback_query(F.data == "mg_an_chart")(self.cb_analytics_chart)
         r.callback_query(F.data == "mg_an_grids")(self.cb_analytics_grids)
         r.callback_query(F.data == "mg_an_refresh")(self.cb_analytics_refresh)
@@ -68,11 +84,16 @@ class MarioGridTelegramRouter:
 
     async def on_start_trading(self, message: Message) -> None:
         changed = self.runtime.start_trading(persist_app_cfg=True)
-        text = (
-            "✅ <b>Торговля запущена!</b> (<code>auto_start=true</code> сохранён)."
-            if changed
-            else "ℹ️ Торговля уже запущена (<b>▶️ Running</b>)."
-        )
+        if changed:
+            snap = self.runtime.get_status_snapshot()
+            note = (
+                ""
+                if snap.price_ws_ready
+                else "\n⏳ Идёт стартовый прогрев/подключение потоков — торговля включится сразу по завершении."
+            )
+            text = f"✅ <b>Торговля запущена!</b> (<code>auto_start=true</code> сохранён).{note}"
+        else:
+            text = "ℹ️ Торговля уже запущена (<b>▶️ Running</b>)."
         await message.answer(text, reply_markup=get_main_keyboard(), parse_mode="HTML")
 
     async def on_stop_trading(self, message: Message) -> None:

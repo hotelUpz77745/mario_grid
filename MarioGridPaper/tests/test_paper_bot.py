@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
 import json
 import os
@@ -10,7 +12,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import Tuple
+from typing import Any, Tuple
+from unittest.mock import AsyncMock, patch
 
 os.environ["MARIOGRID_SILENT"] = "1"
 
@@ -245,6 +248,61 @@ class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
             delivered = await broker.flush_pending_events()
             self.assertGreaterEqual(delivered, 0)
             self.assertEqual(st.lifecycle, PositionLifecycleState.ACTIVE)
+
+    async def test_run_forever_starts_tg_before_warmup_completes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_paper = Path(td)
+            raw_cfg = StrictConfigLoader.read_json(PAPER_CFG_PATH)
+            raw_cfg["paths"]["strategies_dir"] = str(STRATEGIES_DIR)
+            cfg_copy = tmp_paper / "app_paper.json"
+            cfg_copy.write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+
+            rt = MarioGridPaperRuntime.from_app_config(cfg_copy, tmp_paper, configure_logs=False)
+            assert rt.tg_receiver is not None
+            rt.tg_receiver.token = "123456:TEST_TOKEN"
+
+            tg_started = asyncio.Event()
+            release_warmup = asyncio.Event()
+            release_ws = asyncio.Event()
+            warmup_saw_tg = False
+
+            async def fake_tg_start() -> None:
+                tg_started.set()
+                await release_ws.wait()
+
+            async def slow_warmup() -> None:
+                nonlocal warmup_saw_tg
+                await asyncio.wait_for(tg_started.wait(), timeout=2.0)
+                warmup_saw_tg = True
+                await release_warmup.wait()
+
+            async def fake_stream_or_loop(*args: Any, **kwargs: Any) -> None:
+                await release_ws.wait()
+
+            with (
+                patch.object(rt.tg_receiver, "start", side_effect=fake_tg_start),
+                patch.object(rt.tg_receiver, "stop", new=AsyncMock(return_value=None)),
+                patch.object(rt, "warmup_and_reconcile", side_effect=slow_warmup),
+                patch.object(rt.price_stream, "run", side_effect=fake_stream_or_loop),
+                patch.object(rt, "_game_loop", side_effect=fake_stream_or_loop),
+            ):
+                run_task = asyncio.create_task(rt.run_forever())
+                await asyncio.wait_for(tg_started.wait(), timeout=2.0)
+                await asyncio.sleep(0.02)
+
+                # Во время долгого warmup команда start_trading из TG отвечает сразу,
+                # но торговля в FSM включается только после завершения прогрева/реконсила.
+                self.assertTrue(rt.start_trading(persist_app_cfg=False))
+                self.assertFalse(rt.is_paused)
+                self.assertFalse(rt.slots[0].fsm.trading_enabled)
+
+                release_warmup.set()
+                await asyncio.sleep(0.05)
+                self.assertTrue(warmup_saw_tg)
+                self.assertTrue(rt.slots[0].fsm.trading_enabled)
+
+                release_ws.set()
+                await asyncio.wait_for(run_task, timeout=2.0)
 
 
 if __name__ == "__main__":

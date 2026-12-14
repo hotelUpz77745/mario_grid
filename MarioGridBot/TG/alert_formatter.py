@@ -84,4 +84,7 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                     f"[<code>{g.lower_price}..{g.upper_price}</code>] SL=<code>{g.stop_loss_price}</code> | "
                     f"fills=<code>{g.grid_fills_count}</code>"
                 )
+    if snap.is_paused:
+        lines.append("")
+        lines.append("💡 Для запуска торговли нажмите <b>▶️ Start</b> или отправьте <code>/run</code> / <code>старт</code>.")
     return "\n".join(lines)

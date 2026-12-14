@@ -68,6 +68,8 @@ class MarioGridTelegramReceiver:
             if not self.is_user_allowed(uid):
                 self.logger.warning(f"[TG] Unauthorized message from user_id={uid}")
                 return
+            txt = (event.text or "").replace("\n", " ").strip()[:64]
+            self.logger.info(f"[TG] Message from user_id={uid}: {txt!r}")
             return await handler(event, data)
 
         async def check_cb(handler, event: CallbackQuery, data: dict):
@@ -75,6 +77,8 @@ class MarioGridTelegramReceiver:
             if not self.is_user_allowed(uid):
                 self.logger.warning(f"[TG] Unauthorized callback from user_id={uid}")
                 return
+            cb_data = str(event.data or "")[:64]
+            self.logger.info(f"[TG] Callback from user_id={uid}: {cb_data!r}")
             return await handler(event, data)
 
         self.dp.message.outer_middleware.register(check_msg)
@@ -113,10 +117,15 @@ class MarioGridTelegramReceiver:
             except asyncio.CancelledError:
                 raise
             except TelegramConflictError:
-                self.logger.warning("[TG] ConflictError (another instance polling). Retry in 15s...")
+                self.logger.warning(
+                    "[TG] ConflictError (409: another process is polling this TG token — "
+                    "check duplicate instances). Retry in 15s..."
+                )
+                await self.stop()
                 await asyncio.sleep(15)
             except Exception as exc:
                 self.logger.warning(f"[TG] Polling error ({exc}); retry in {backoff_sec}s...")
+                await self.stop()
                 await asyncio.sleep(backoff_sec)
                 backoff_sec = min(30, backoff_sec + 5)
 

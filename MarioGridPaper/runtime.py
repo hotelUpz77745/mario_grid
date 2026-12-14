@@ -104,6 +104,7 @@ class MarioGridPaperRuntime:
         auto_start = bool(app_sec["auto_start"])
         self.is_paused: bool = (not auto_start) if tg_enabled else False
         self.is_running: bool = False
+        self._warming_up: bool = False
         self._alert_loop: Optional[asyncio.AbstractEventLoop] = None
 
     def _on_domain_event(self, event: DomainEvent) -> None:
@@ -124,8 +125,9 @@ class MarioGridPaperRuntime:
         if not self.is_paused:
             return False
         self.is_paused = False
-        for slot in self.slots:
-            slot.fsm.set_trading_enabled(True)
+        if not self._warming_up:
+            for slot in self.slots:
+                slot.fsm.set_trading_enabled(True)
         if persist_app_cfg:
             self._persist_auto_start(True)
         self.logger.info("[PAPER] Trading switched -> RUNNING")
@@ -418,6 +420,7 @@ class MarioGridPaperRuntime:
                 if bars:
                     slot.fsm.on_price_tick(sym, bars[-1].close)
                     slot.broker.update_price(sym, bars[-1].close)
+                await asyncio.sleep(0)
 
             bulk_px = await self.public_client.get_prices_bulk(slot.passport.symbols)
             for sym, px in bulk_px.items():
@@ -510,25 +513,32 @@ class MarioGridPaperRuntime:
     async def run_forever(self) -> None:
         self._alert_loop = asyncio.get_running_loop()
         self.is_running = True
-        await self.warmup_and_reconcile()
-
-        tasks: List[asyncio.Task[Any]] = [
-            asyncio.create_task(
-                self.price_stream.run(
-                    self.on_price_tick,
-                    on_closed_candle=self.on_closed_candle,
-                    on_reconnected=self._catchup_closed_candles_on_reconnect,
-                ),
-                name="mg_paper_price_ws",
-            ),
-            asyncio.create_task(self._game_loop(), name="mg_paper_game_loop"),
-        ]
-        if self.tg_receiver is not None and self.tg_receiver.token:
-            tasks.append(asyncio.create_task(self.tg_receiver.start(), name="mg_paper_tg_receiver"))
+        self._warming_up = True
+        tasks: List[asyncio.Task[Any]] = []
 
         try:
+            if self.tg_receiver is not None and self.tg_receiver.token:
+                tasks.append(asyncio.create_task(self.tg_receiver.start(), name="mg_paper_tg_receiver"))
+            await self.warmup_and_reconcile()
+            self._warming_up = False
+            for slot in self.slots:
+                slot.fsm.set_trading_enabled(not self.is_paused)
+            tasks.extend(
+                [
+                    asyncio.create_task(
+                        self.price_stream.run(
+                            self.on_price_tick,
+                            on_closed_candle=self.on_closed_candle,
+                            on_reconnected=self._catchup_closed_candles_on_reconnect,
+                        ),
+                        name="mg_paper_price_ws",
+                    ),
+                    asyncio.create_task(self._game_loop(), name="mg_paper_game_loop"),
+                ]
+            )
             await asyncio.gather(*tasks)
         finally:
+            self._warming_up = False
             self.is_running = False
             self.price_stream.stop()
             for slot in self.slots:
