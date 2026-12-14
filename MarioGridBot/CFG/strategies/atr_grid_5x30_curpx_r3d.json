@@ -99,6 +99,8 @@
         "_desc_enabled": "true = защита от перегретого 8h фандинга против стороны сетки",
         "max_same_side_grids": null,
         "_desc_max_same_side_grids": "null = без ограничения по стороне (все слоты доступны)",
+        "_recommended_min_leverage_display": "5x",
+        "_desc_recommended_min_leverage_display": "Правило 11 (только документация, в расчёте объёма НЕ участвует): при max_open_grids=10 (RP 1.5% eq, $60..nocap) на счёте Binance Futures (HEDGE) должно стоять плечо >= 5x (оптимально 5x-10x), чтобы хватало свободной маржи на одновременное удержание до 10 сеток суммарным номиналом ~0.9x-2.5x от equity (на 1x маржи не хватит)",
         "max_portfolio_risk_pct": null,
         "_desc_max_portfolio_risk_pct": "null = риск контролируется через risk_parity_grid",
         "dd_throttle_enabled": false,
