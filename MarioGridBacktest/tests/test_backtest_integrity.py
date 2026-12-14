@@ -284,7 +284,10 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
             paper_fsm = PositionLifecycleFSM(
                 passport, paper_b, specs, RuntimeStateStore(Path(td) / "rt"),
                 GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
-                GridValidator(specs, 0.05), GridTopologyHealer(specs, True, 0.05, 1e-8),
+                GridValidator(specs, 0.05),
+                GridTopologyHealer(
+                    specs, True, 0.05, 1e-8, max_active_limit_orders_per_side=passport.grid.max_active_limit_orders_per_side
+                ),
                 None, 1e-8, 0.0005, income_collector=paper_b, liquidation_retry_delay_sec=0.0,
             )
             paper_b.set_stream_callbacks(paper_fsm.on_position_update, paper_fsm.on_order_trade_update)
@@ -298,7 +301,10 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
             sim_fsm = PositionLifecycleFSM(
                 passport, sim_b, specs, InMemoryRuntimeStore(),
                 GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
-                GridValidator(specs, 0.05), GridTopologyHealer(specs, True, 0.05, 1e-8),
+                GridValidator(specs, 0.05),
+                GridTopologyHealer(
+                    specs, True, 0.05, 1e-8, max_active_limit_orders_per_side=passport.grid.max_active_limit_orders_per_side
+                ),
                 None, 1e-8, 0.0005, income_collector=sim_b, liquidation_retry_delay_sec=0.0, clock_ms=sim_b.clock_ms,
             )
             sim_b.set_stream_callbacks(sim_fsm.on_position_update, sim_fsm.on_order_trade_update)

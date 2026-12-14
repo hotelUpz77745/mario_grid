@@ -94,6 +94,20 @@
         "qty_zero_epsilon": 1e-8,
         "_desc_qty_zero_epsilon": "Порог обнуления количества контрактов (<= 1e-8 считается нулевой позицией)"
     },
+    "order_placement": {
+        "batch_chunk_size": 1,
+        "_desc_batch_chunk_size": "Сколько лимитных ордеров отправлять за один шаг билдинга/ремонта сетки (1 = имитация реального пошагового бутстрапа)",
+        "base_delay_sec": 0.12,
+        "_desc_base_delay_sec": "Базовая межуровневая пауза перед 2-м шагом билда в секундах (0.12 = 120 мс)",
+        "step_increment_sec": 0.04,
+        "_desc_step_increment_sec": "Микро-инкремент паузы на каждом последующем шаге билдинга в секундах (+40 мс/шаг)",
+        "max_step_delay_sec": 0.4,
+        "_desc_max_step_delay_sec": "Потолок межуровневой паузы при длинном билде в секундах (0.40 = 400 мс)",
+        "rate_limit_retry_delay_ms": 20,
+        "_desc_rate_limit_retry_delay_ms": "Пауза ретрая при rate-limit ошибке в миллисекундах (20 мс, паритет с PROD)",
+        "rate_limit_max_retries": 2,
+        "_desc_rate_limit_max_retries": "Количество быстрых ретраев по 20 мс (паритет с PROD)"
+    },
     "telegram": {
         "enabled": true,
         "_desc_enabled": "true = включить Telegram-панель управления бумажным ботом; false = выключить",

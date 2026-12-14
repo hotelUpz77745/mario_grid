@@ -60,6 +60,9 @@ class GridAnalyticsManager:
             loaded.setdefault("active_grids_detail", [])
             loaded.setdefault("exit_reasons", {})
             loaded.setdefault("per_coin", {})
+            loaded.setdefault("open_realized_grid_gross_usd", 0.0)
+            loaded.setdefault("open_accrued_fees_usd", 0.0)
+            loaded.setdefault("open_realized_grid_pnl_usd", 0.0)
             for sym in symbols:
                 loaded["per_coin"].setdefault(sym.upper(), self._empty_coin())
             return loaded
@@ -71,6 +74,9 @@ class GridAnalyticsManager:
             "start_balance_usd": self.start_balance_usd,
             "current_equity_usd": self.start_balance_usd,
             "realized_pnl_usd": 0.0,
+            "open_realized_grid_gross_usd": 0.0,
+            "open_accrued_fees_usd": 0.0,
+            "open_realized_grid_pnl_usd": 0.0,
             "unrealized_pnl_usd": 0.0,
             "net_pnl_usd": 0.0,
             "roi_pct": 0.0,
@@ -154,6 +160,7 @@ class GridAnalyticsManager:
     ) -> None:
         st = self._state
         longs, shorts, total_unr = 0, 0, 0.0
+        open_grid_gross, open_grid_fees, open_grid_net_sum = 0.0, 0.0, 0.0
         details: List[Dict[str, Any]] = []
 
         for gs in active_states:
@@ -162,13 +169,11 @@ class GridAnalyticsManager:
             else:
                 shorts += 1
             px = last_prices.get(gs.symbol, gs.avg_entry_price or gs.entry_price or 0.0)
-            unr = 0.0
-            if gs.in_position and gs.avg_entry_price is not None and px > 0.0:
-                unr = (
-                    (px - gs.avg_entry_price) * gs.position_qty
-                    if gs.side == "LONG"
-                    else (gs.avg_entry_price - px) * gs.position_qty
-                )
+            unr = gs.unrealized_pnl_usd(px)
+            grid_net = gs.realized_grid_net_pnl_usd()
+            open_grid_gross += float(gs.realized_grid_pnl_usd)
+            open_grid_fees += float(gs.accrued_fees_usd)
+            open_grid_net_sum += grid_net
             total_unr += unr
             details.append(
                 {
@@ -186,7 +191,11 @@ class GridAnalyticsManager:
                     "total_levels": len(gs.levels),
                     "open_limits": sum(1 for lvl in gs.levels if lvl.status == "OPEN"),
                     "grid_fills_count": gs.grid_fills_count,
+                    "realized_grid_pnl_usd": round(float(gs.realized_grid_pnl_usd), 4),
+                    "accrued_fees_usd": round(float(gs.accrued_fees_usd), 4),
+                    "realized_grid_net_usd": round(grid_net, 4),
                     "unrealized_pnl_usd": round(unr, 4),
+                    "total_cycle_pnl_usd": round(grid_net + unr, 4),
                     "grid_mode": gs.grid_mode,
                     "atr_cap_mode": gs.atr_cap_mode,
                     "rebuilds_count": gs.rebuilds_count,
@@ -195,6 +204,9 @@ class GridAnalyticsManager:
 
         st["open_long_grids"] = longs
         st["open_short_grids"] = shorts
+        st["open_realized_grid_gross_usd"] = round(open_grid_gross, 4)
+        st["open_accrued_fees_usd"] = round(open_grid_fees, 4)
+        st["open_realized_grid_pnl_usd"] = round(open_grid_net_sum, 4)
         st["unrealized_pnl_usd"] = round(total_unr, 4)
         st["active_grids_detail"] = details
         self._update_equity_extrema(current_equity_usd)

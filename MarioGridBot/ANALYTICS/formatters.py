@@ -27,13 +27,14 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         if ex_map
         else ""
     )
+    open_grid_real = float(state.get("open_realized_grid_pnl_usd", 0.0))
     return (
         f"📊 <b>MarioGrid Analytics</b> (<code>{state['slot_id']}</code>)\n"
         f"Паспорт: <code>{state['strategy_id']}</code>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"Старт: <code>${start_b:,.2f}</code> → Equity: <b>${cur_eq:,.2f}</b>\n"
         f"Net PnL: <b>${state['net_pnl_usd']:+,.2f}</b> (<b>{state['roi_pct']:+.2f}%</b>)\n"
-        f"[Real: <code>${state['realized_pnl_usd']:+.2f}</code> | Float: <code>${state['unrealized_pnl_usd']:+.2f}</code>]\n"
+        f"[Real закр.: <code>${state['realized_pnl_usd']:+.2f}</code> | Сетка акт.: <code>${open_grid_real:+.2f}</code> | Float: <code>${state['unrealized_pnl_usd']:+.2f}</code>]\n"
         f"🏆 ATH: <code>${peak_eq:,.2f}</code> (<code>{peak_roi:+.2f}%</code>) | MinEq: <code>${state['min_equity_usd']:,.2f}</code>\n"
         f"MaxDD: <code>{state['max_drawdown_pct']:.2f}%</code> (<code>${state['max_drawdown_usd']:,.2f}</code>)\n"
         f"Циклов: <b>{state['cycles_total']}</b> | WR: <b>{state['winrate_pct']:.1f}%</b> | PF: <b>{state['profit_factor']:.2f}</b>\n"
@@ -56,11 +57,14 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
             emoji = "🟢" if g["side"] == "LONG" else "🔴"
             tot = max(1, int(g["total_levels"]) - 1)
             cur_idx = g["cur_grid_index"] if g["cur_grid_index"] is not None else "?"
+            real_net = float(g.get("realized_grid_net_usd", 0.0))
+            unr_v = float(g.get("unrealized_pnl_usd", 0.0))
+            tot_v = float(g.get("total_cycle_pnl_usd", real_net + unr_v))
             lines.append(
                 f"\n{emoji} <b>{g['symbol']} {g['side']}</b> [<code>L{cur_idx}/{tot}</code> | lim: <code>{g['open_limits']}</code>]\n"
                 f"  Цена: <code>{g['cur_price']:.6g}</code> | Avg: <code>{g['avg_entry_price']}</code> | Qty: <code>{g['position_qty']}</code>\n"
                 f"  Диапазон: <code>{g['lower_price']} .. {g['upper_price']}</code> | SL: <code>{g['stop_loss_price']}</code>\n"
-                f"  Fills: <code>{g['grid_fills_count']}</code> | Float: <b>${g['unrealized_pnl_usd']:+.2f}</b>"
+                f"  Fills: <code>{g['grid_fills_count']}</code> | Сеткой: <b>${real_net:+.2f}</b> | Float: <b>${unr_v:+.2f}</b> | Σ: <b>${tot_v:+.2f}</b>"
             )
 
     per_coin = state.get("per_coin") or {}

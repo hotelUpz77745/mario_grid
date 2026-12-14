@@ -112,6 +112,10 @@ class ActiveGridBrief:
     upper_price: Optional[float]
     stop_loss_price: Optional[float]
     grid_fills_count: int
+    realized_grid_net_usd: float = 0.0
+    unrealized_pnl_usd: float = 0.0
+    open_limits_count: int = 0
+    target_limits_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

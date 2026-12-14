@@ -19,17 +19,18 @@ from MarioGridBot.c_log import UnifiedLogger, configure_file_logging
 from MarioGridBot.CORE.candle_aggregator import CandleAggregator, timeframe_to_ms
 from MarioGridBot.CORE.config_loader import (
     BinanceFuturesConfig,
+    OrderPlacementConfig,
     StrategyPassport,
     StrictConfigLoader,
     WsPriceStreamConfig,
 )
-from MarioGridBot.CORE.events import ActiveGridBrief, DomainEvent, PriceTick, StatusSnapshot
+from MarioGridBot.CORE.events import DomainEvent, PriceTick, StatusSnapshot
 from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
 from MarioGridBot.CORE.FSM.reconciler import ExchangeReconciler
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
 from MarioGridBot.CORE.GRID.grid_rebuilder import GridRangeRebuilder
 from MarioGridBot.CORE.GRID.grid_validator import GridValidator
-from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
+from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer, build_active_grid_brief
 from MarioGridBot.CORE.MARKOV.market_sentinel import MarketSentinel
 from MarioGridBot.CORE.MARKOV.portfolio_risk_guard import PortfolioRiskGuard
 from MarioGridBot.CORE.MARKOV.signal_engine import MarkovSignalEngine
@@ -154,15 +155,11 @@ class MarioGridPaperRuntime:
         slot = self.slots[0]
         p = slot.passport
         briefs = [
-            ActiveGridBrief(
-                symbol=gs.symbol,
-                side=gs.side,
-                cur_grid_index=gs.cur_grid_index,
-                total_levels=len(gs.levels),
-                lower_price=gs.lower_price,
-                upper_price=gs.upper_price,
-                stop_loss_price=gs.stop_loss_price,
-                grid_fills_count=gs.grid_fills_count,
+            build_active_grid_brief(
+                gs,
+                slot.fsm.last_prices.get(gs.symbol),
+                p.grid.max_active_limit_orders_per_side,
+                p.grid.rebuy_on_unload_fill,
             )
             for gs in slot.fsm.get_active_states()
         ]
@@ -245,6 +242,7 @@ class MarioGridPaperRuntime:
             )
 
         bf_cfg = BinanceFuturesConfig.from_dict(app_cfg["binance_futures"])
+        placement_cfg = OrderPlacementConfig.from_dict(app_cfg["order_placement"])
         ws_cfg = WsPriceStreamConfig.from_dict(app_cfg["ws_price_stream"])
         paper_cfg = PaperBrokerConfig.from_dict(app_cfg["paper_broker"])
         an_cfg = app_cfg["analytics"]
@@ -319,6 +317,7 @@ class MarioGridPaperRuntime:
                 rebuy_on_unload_fill=p.grid.rebuy_on_unload_fill,
                 min_notional_safety_ratio=bf_cfg.min_notional_safety_ratio,
                 qty_zero_epsilon=bf_cfg.qty_zero_epsilon,
+                max_active_limit_orders_per_side=p.grid.max_active_limit_orders_per_side,
             )
             fsm = PositionLifecycleFSM(
                 passport=p,
@@ -337,6 +336,7 @@ class MarioGridPaperRuntime:
                 market_sentinel=market_sentinel,
                 portfolio_risk_guard=portfolio_risk_guard,
                 grid_rebuilder=grid_rebuilder,
+                order_placement_cfg=placement_cfg,
             )
             broker.set_stream_callbacks(fsm.on_position_update, fsm.on_order_trade_update)
             reconciler = ExchangeReconciler(fsm)

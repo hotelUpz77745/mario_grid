@@ -198,6 +198,7 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
         hedge_mode: bool = False,
         max_open_grids: int = 10,
         exchange: Optional[MockBinanceExchange] = None,
+        max_active_limit_orders_per_side: Optional[int] = 5,
     ) -> Tuple[PositionLifecycleFSM, ExchangeReconciler, MockBinanceExchange, GridAnalyticsManager, BinanceUserDataStream]:
         app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
         slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_main"])
@@ -206,7 +207,8 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
         passport = StrictConfigLoader.load_strategy_passport(
             STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "test_slot", slot_cfg
         )
-        passport = dataclasses.replace(passport, hedge_mode=hedge_mode)
+        grid_cfg = dataclasses.replace(passport.grid, max_active_limit_orders_per_side=max_active_limit_orders_per_side)
+        passport = dataclasses.replace(passport, hedge_mode=hedge_mode, grid=grid_cfg)
 
         specs = SpecManager(
             specs_cfg={
@@ -238,7 +240,13 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
             runtime_store=store,
             grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
             grid_validator=GridValidator(specs, min_notional_safety_ratio=0.05),
-            topology_healer=GridTopologyHealer(specs, True, 0.05, 1e-8),
+            topology_healer=GridTopologyHealer(
+                specs,
+                True,
+                0.05,
+                1e-8,
+                max_active_limit_orders_per_side=passport.grid.max_active_limit_orders_per_side,
+            ),
             analytics=analytics,
             qty_zero_epsilon=1e-8,
             taker_fee_rate=0.0005,
@@ -292,7 +300,9 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
 
     async def test_stream_ping_pong_fill_edge_liquidation_and_matplotlib_chart(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            fsm, _, ex, analytics, uds = self._build_stack(Path(td), hedge_mode=False)
+            fsm, _, ex, analytics, uds = self._build_stack(
+                Path(td), hedge_mode=False, max_active_limit_orders_per_side=None
+            )
             self.assertTrue(await fsm.handle_markov_signal(self._signal("SOLUSDT", "LONG"), []))
             st = fsm.states["SOLUSDT"]["LONG"]
             self.assertEqual(st.lifecycle, PositionLifecycleState.ACTIVE)
@@ -353,8 +363,10 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
 
     async def test_edge_dust_less_than_one_level_and_stop_loss(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            # Тест пыли < 1 уровня на краю разгрузки
-            fsm, _, ex, analytics, uds = self._build_stack(Path(td) / "dust")
+            # Тест пыли < 1 уровня на краю разгрузки (полная лестница для прямого триггера края)
+            fsm, _, ex, analytics, uds = self._build_stack(
+                Path(td) / "dust", max_active_limit_orders_per_side=None
+            )
             await fsm.handle_markov_signal(self._signal("SOLUSDT", "LONG"), [])
             st = fsm.states["SOLUSDT"]["LONG"]
             edge_idx = st.final_unload_edge_index()

@@ -78,7 +78,13 @@ class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
             runtime_store=runtime_store,
             grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
             grid_validator=GridValidator(specs, min_notional_safety_ratio=0.05),
-            topology_healer=GridTopologyHealer(specs, True, 0.05, 1e-8),
+            topology_healer=GridTopologyHealer(
+                specs,
+                True,
+                0.05,
+                1e-8,
+                max_active_limit_orders_per_side=passport.grid.max_active_limit_orders_per_side,
+            ),
             analytics=analytics,
             qty_zero_epsilon=1e-8,
             taker_fee_rate=p_cfg.taker_fee_rate,
@@ -110,6 +116,11 @@ class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
             rt = MarioGridPaperRuntime.from_app_config(cfg_copy, tmp_paper, configure_logs=False)
             self.assertEqual(len(rt.slots), 1)
             self.assertEqual(rt.slots[0].passport.slot_id, "markov_grid_paper")
+            self.assertEqual(rt.slots[0].fsm.healer.max_active_limit_orders_per_side, 5)
+            self.assertIsNotNone(rt.slots[0].fsm.executor.placement_cfg)
+            assert rt.slots[0].fsm.executor.placement_cfg is not None
+            self.assertEqual(rt.slots[0].fsm.executor.placement_cfg.batch_chunk_size, 1)
+            self.assertAlmostEqual(rt.slots[0].fsm.executor.placement_cfg.rate_limit_retry_delay_sec, 0.02, places=6)
             self.assertTrue(rt.is_paused)
 
             snap = rt.get_status_snapshot()

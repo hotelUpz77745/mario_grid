@@ -78,11 +78,18 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
             for g in snap.active_grids:
                 emoji = "🟢" if g.side == "LONG" else "🔴"
                 tot = max(1, g.total_levels - 1)
+                lim_str = (
+                    f"lim=<code>{g.open_limits_count}/{g.target_limits_count}</code> | "
+                    if g.target_limits_count > 0
+                    else ""
+                )
+                sum_pnl = g.realized_grid_net_usd + g.unrealized_pnl_usd
                 lines.append(
                     f"{emoji} <code>{g.symbol}</code> {g.side}: "
-                    f"L<code>{g.cur_grid_index}/{tot}</code> | "
+                    f"L<code>{g.cur_grid_index}/{tot}</code> | {lim_str}"
                     f"[<code>{g.lower_price}..{g.upper_price}</code>] SL=<code>{g.stop_loss_price}</code> | "
-                    f"fills=<code>{g.grid_fills_count}</code>"
+                    f"fills=<code>{g.grid_fills_count}</code> | "
+                    f"Сеткой=<b>${g.realized_grid_net_usd:+.2f}</b> | Float=<b>${g.unrealized_pnl_usd:+.2f}</b> (Σ <b>${sum_pnl:+.2f}</b>)"
                 )
     if snap.is_paused:
         lines.append("")

@@ -215,6 +215,20 @@ class GridPositionState:
             return "BUY" if role == "ACCUMULATE" else "SELL"
         return "SELL" if role == "ACCUMULATE" else "BUY"
 
+    def realized_grid_net_pnl_usd(self) -> float:
+        """Накопленный сеткой реализованный PnL (нетто за вычетом уже учтённых комиссий активного цикла)."""
+        return float(self.realized_grid_pnl_usd) - float(self.accrued_fees_usd)
+
+    def unrealized_pnl_usd(self, current_price: Optional[float]) -> float:
+        """Текущий плавающий PnL остаточной позиции при цене current_price."""
+        if not self.in_position or self.position_qty <= 0.0 or current_price is None or current_price <= 0.0:
+            return 0.0
+        ep = self.avg_entry_price if self.avg_entry_price is not None else self.entry_price
+        if ep is None or ep <= 0.0:
+            return 0.0
+        px = float(current_price)
+        return ((px - ep) * self.position_qty) if self.side == "LONG" else ((ep - px) * self.position_qty)
+
     def worst_case_sl_risk_usd(self) -> float:
         """Худший допустимый убыток открытой сетки до stop_loss_price (текущая поза + оставшиеся уровни добора)."""
         if self.lifecycle == PositionLifecycleState.IDLE or self.stop_loss_price is None:

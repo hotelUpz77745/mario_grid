@@ -8,7 +8,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from MarioGridBot.c_log import UnifiedLogger
-from MarioGridBot.CORE.config_loader import StrategyPassport
+from MarioGridBot.CORE.config_loader import OrderPlacementConfig, StrategyPassport
 from MarioGridBot.CORE.events import (
     DomainEvent, GridClosedEvent, GridOpenedEvent, OrderTradeUpdateEvent, OrphanCleanedEvent, PositionUpdateEvent,
 )
@@ -57,6 +57,7 @@ class PositionLifecycleFSM:
         market_sentinel: Optional[MarketSentinel] = None,
         portfolio_risk_guard: Optional[PortfolioRiskGuard] = None,
         grid_rebuilder: Optional[GridRangeRebuilder] = None,
+        order_placement_cfg: Optional[OrderPlacementConfig] = None,
     ):
         self.passport = passport
         self.broker = broker
@@ -69,7 +70,13 @@ class PositionLifecycleFSM:
             passport.grid, spec_manager, grid_validator.min_notional_safety_ratio, qty_zero_epsilon
         )
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
-        self.executor = GridOrderExecutor(broker, clock_ms=self._clock_ms)
+        self.executor = GridOrderExecutor(
+            broker,
+            clock_ms=self._clock_ms,
+            placement_cfg=order_placement_cfg,
+            max_active_limit_orders_per_side=passport.grid.max_active_limit_orders_per_side,
+            rebuy_on_unload_fill=passport.grid.rebuy_on_unload_fill,
+        )
         self.analytics = analytics
         self.qty_zero_epsilon = float(qty_zero_epsilon)
         self.taker_fee_rate = float(taker_fee_rate)
@@ -119,24 +126,27 @@ class PositionLifecycleFSM:
             if self.states[sym][side].lifecycle != PositionLifecycleState.IDLE  # type: ignore[index]
         ]
 
+    def calc_open_realized_net_pnl_usd(self) -> float:
+        """Суммарный реализованный нетто-PnL пинг-понга по всем открытым активным сеткам."""
+        return sum(
+            st.realized_grid_net_pnl_usd()
+            for pair in self.states.values()
+            for st in pair.values()
+            if st.lifecycle != PositionLifecycleState.IDLE
+        )
+
     def calc_unrealized_pnl_usd(self) -> float:
-        total = 0.0
-        for sym, pair in self.states.items():
-            px = self.last_prices.get(sym)
-            if px is None or px <= 0.0:
-                continue
-            for st in pair.values():
-                if not st.in_position or st.position_qty <= self.qty_zero_epsilon or st.avg_entry_price is None:
-                    continue
-                total += (
-                    (px - st.avg_entry_price) * st.position_qty
-                    if st.side == "LONG"
-                    else (st.avg_entry_price - px) * st.position_qty
-                )
-        return total
+        return sum(
+            st.unrealized_pnl_usd(self.last_prices.get(sym))
+            for sym, pair in self.states.items()
+            for st in pair.values()
+        )
 
     def get_equity_usd(self) -> float:
-        return max(0.0, self.realized_balance_usd + self.calc_unrealized_pnl_usd())
+        return max(
+            0.0,
+            self.realized_balance_usd + self.calc_open_realized_net_pnl_usd() + self.calc_unrealized_pnl_usd(),
+        )
 
     def _persist(self, symbol: str) -> None:
         sym = symbol.upper().strip()
@@ -456,6 +466,8 @@ class PositionLifecycleFSM:
 
             await self.executor.apply_repair_plan(state, plan)
             self._persist(sym)
+            if self.analytics is not None:
+                self.analytics.update_active_grids(self.get_active_states(), self.last_prices, self.get_equity_usd())
 
     async def on_position_update(self, event: PositionUpdateEvent) -> None:
         sym, side = event.symbol, event.side

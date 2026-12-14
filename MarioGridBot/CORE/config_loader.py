@@ -54,6 +54,47 @@ class BinanceFuturesConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class OrderPlacementConfig:
+    """Параметры постепенного выставления лимиток с микро-инкрементом задержки и 20ms rate-limit ретраем."""
+
+    batch_chunk_size: int
+    base_delay_sec: float
+    step_increment_sec: float
+    max_step_delay_sec: float
+    rate_limit_retry_delay_sec: float
+    rate_limit_max_retries: int
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "OrderPlacementConfig":
+        chunk_sz = max(1, min(5, int(raw["batch_chunk_size"])))
+        base_d = max(0.0, float(raw["base_delay_sec"]))
+        inc_d = max(0.0, float(raw["step_increment_sec"]))
+        max_d = max(base_d, float(raw["max_step_delay_sec"]))
+        retry_sec = max(0.0, float(raw["rate_limit_retry_delay_ms"]) / 1000.0)
+        retries = max(0, int(raw["rate_limit_max_retries"]))
+        return cls(
+            batch_chunk_size=chunk_sz,
+            base_delay_sec=base_d,
+            step_increment_sec=inc_d,
+            max_step_delay_sec=max_d,
+            rate_limit_retry_delay_sec=retry_sec,
+            rate_limit_max_retries=retries,
+        )
+
+    @classmethod
+    def instant(cls) -> "OrderPlacementConfig":
+        """Нулевые паузы для потикового бэктеста (при сохранении 20ms rate-limit параметров совместимости)."""
+        return cls(
+            batch_chunk_size=5,
+            base_delay_sec=0.0,
+            step_increment_sec=0.0,
+            max_step_delay_sec=0.0,
+            rate_limit_retry_delay_sec=0.02,
+            rate_limit_max_retries=2,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class WsPriceStreamConfig:
     chunk_size: int
     ping_sec: float
@@ -280,6 +321,7 @@ class GridConfig:
     atr_cap_mode: str  # 'cap_sl_pct' | 'auto_widen_step' | 'strict_skip'
     max_sl_span_ratio: float
     max_total_intervals: int
+    max_active_limit_orders_per_side: Optional[int]
     rebuy_on_unload_fill: bool
     sl_gap_steps: Optional[float]
     rebuild_interval_days: Optional[int]
@@ -307,6 +349,10 @@ class GridConfig:
         max_iv = int(raw["max_total_intervals"])
         if max_iv < 2:
             raise ValueError("max_total_intervals must be >= 2")
+        raw_max_side = raw["max_active_limit_orders_per_side"]
+        max_per_side = int(raw_max_side) if raw_max_side is not None else None
+        if max_per_side is not None and max_per_side < 1:
+            raise ValueError("max_active_limit_orders_per_side must be >= 1 or null")
         reb_days = int(reb["interval_days"]) if reb["interval_days"] is not None else None
         if reb_days is not None and reb_days < 1:
             raise ValueError("grid.rebuild.interval_days must be >= 1 or null")
@@ -318,6 +364,7 @@ class GridConfig:
             atr_cap_mode=cap_mode,
             max_sl_span_ratio=_pct_to_ratio(raw["max_sl_span_pct"]),
             max_total_intervals=max_iv,
+            max_active_limit_orders_per_side=max_per_side,
             rebuy_on_unload_fill=bool(raw["rebuy_on_unload_fill"]),
             sl_gap_steps=float(raw["sl_gap_steps"]) if raw["sl_gap_steps"] is not None else None,
             rebuild_interval_days=reb_days,

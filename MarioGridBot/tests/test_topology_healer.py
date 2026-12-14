@@ -150,6 +150,57 @@ class TestGridTopologyHealer(unittest.TestCase):
         self.assertEqual(plan.orders_to_place[0].order_side, "BUY")
         self.assertEqual(plan.orders_to_place[0].price, 100.0)
 
+    def test_sliding_window_cancels_out_of_window_orders_and_sorts_center_out(self) -> None:
+        prices = [90.0 + i for i in range(21)]
+        anchor = 5
+        levels = []
+        for idx, px in enumerate(prices):
+            if idx == anchor:
+                role, oside = "ANCHOR", None
+            elif idx < anchor:
+                role, oside = "ACCUMULATE", "BUY"
+            else:
+                role, oside = "UNLOAD", "SELL"
+            levels.append(
+                GridLevelState(
+                    index=idx, price=px, role=role, order_side=oside, base_qty=1.0, order_qty=0.0 if idx == anchor else 1.0, status="IDLE"
+                )  # type: ignore[arg-type]
+            )
+        state = GridPositionState(
+            symbol="SOLUSDT",
+            side="LONG",
+            lifecycle=PositionLifecycleState.ACTIVE,
+            in_position=True,
+            entry_price=95.0,
+            avg_entry_price=95.0,
+            position_qty=12.0,
+            lower_price=90.0,
+            upper_price=110.0,
+            stop_loss_price=88.0,
+            anchor_index=anchor,
+            cur_grid_index=anchor,
+            single_level_qty=1.0,
+            levels=levels,
+        )
+        healer_w5 = GridTopologyHealer(
+            self.specs, True, 0.05, 1e-8, max_active_limit_orders_per_side=5
+        )
+        # Ползунок сдвинулся на L8: на бирже висит лишний дальний L2 (BUY, вышел за окно 3..7) и нет части окна
+        open_orders = [
+            {"symbol": "SOLUSDT", "positionSide": "LONG", "orderId": 2002, "side": "BUY", "price": "92.0", "origQty": "1.0", "executedQty": "0.0"},
+            {"symbol": "SOLUSDT", "positionSide": "LONG", "orderId": 2006, "side": "BUY", "price": "96.0", "origQty": "1.0", "executedQty": "0.0"},
+            {"symbol": "SOLUSDT", "positionSide": "LONG", "orderId": 2007, "side": "BUY", "price": "97.0", "origQty": "1.0", "executedQty": "0.0"},
+            {"symbol": "SOLUSDT", "positionSide": "LONG", "orderId": 2009, "side": "SELL", "price": "99.0", "origQty": "1.0", "executedQty": "0.0"},
+        ]
+        plan = healer_w5.plan_repair(state, open_orders, current_price=98.1, live_position_qty=12.0, filled_level_index=8)
+        self.assertEqual(plan.new_cur_grid_index, 8)
+        self.assertEqual(plan.orders_to_cancel, [2002])  # L2 вышел за окно 5 от 8 -> снят (Вариант А)
+        placed_idxs = [o.level_index for o in plan.orders_to_place]
+        # В окне должны появиться UNLOAD [10,11,12,13] и ACCUMULATE [5,4,3], причём ближайшие к L8 идут первыми
+        self.assertEqual(set(placed_idxs), {3, 4, 5, 10, 11, 12, 13})
+        self.assertEqual(placed_idxs[0], 10)  # дист 2 от 8 -> первый
+        self.assertTrue(all(o.qty == 1.0 for o in plan.orders_to_place))
+
 
 if __name__ == "__main__":
     unittest.main()

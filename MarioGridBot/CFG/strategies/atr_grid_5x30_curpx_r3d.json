@@ -135,6 +135,8 @@
         "_desc_max_sl_span_pct": "Потолок зоны SL/закупки в % от 100 (30.0 = макс. 30% SL)",
         "max_total_intervals": 20,
         "_desc_max_total_intervals": "Верхний предел общего числа интервалов сетки (20 = ~3 уровня добора + ~17 уровней разгрузки)",
+        "max_active_limit_orders_per_side": 5,
+        "_desc_max_active_limit_orders_per_side": "Максимум одновременно поддерживаемых на бирже лимиток в каждую сторону от ползунка (5 = экономия маржи и мягкий лимит ордеров без изменения размера уровня; null = вся сетка)",
         "rebuy_on_unload_fill": true,
         "_desc_rebuy_on_unload_fill": "true = классический Ping-Pong (превзошёл One-Way и на 3Y IS, и на 2Y OOS)",
         "sl_gap_steps": 1.0,

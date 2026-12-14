@@ -12,7 +12,7 @@ import numpy as np
 
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.candle_aggregator import CandleAggregator
-from MarioGridBot.CORE.config_loader import StrategyPassport, StrictConfigLoader
+from MarioGridBot.CORE.config_loader import OrderPlacementConfig, StrategyPassport, StrictConfigLoader
 from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
 from MarioGridBot.CORE.GRID.grid_rebuilder import GridRangeRebuilder
@@ -180,6 +180,7 @@ class TickBacktestRunner:
             rebuy_on_unload_fill=passport.grid.rebuy_on_unload_fill,
             min_notional_safety_ratio=min_notional_safety_ratio,
             qty_zero_epsilon=sim_cfg.qty_zero_epsilon,
+            max_active_limit_orders_per_side=passport.grid.max_active_limit_orders_per_side,
         )
         fsm = PositionLifecycleFSM(
             passport=passport,
@@ -198,6 +199,7 @@ class TickBacktestRunner:
             market_sentinel=market_sentinel,
             portfolio_risk_guard=portfolio_risk_guard,
             grid_rebuilder=grid_rebuilder,
+            order_placement_cfg=OrderPlacementConfig.instant(),
         )
         broker.set_stream_callbacks(fsm.on_position_update, fsm.on_order_trade_update)
         fsm.set_trading_enabled(True)

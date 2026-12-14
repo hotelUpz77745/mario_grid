@@ -4,10 +4,88 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from MarioGridBot.CORE.events import ActiveGridBrief
 from MarioGridBot.CORE.models import GridLevelState, GridPositionState, LevelRoleType, OrderSideType
 from MarioGridBot.CORE.spec_manager import SpecManager
+
+
+def select_active_window_indices(
+    state: GridPositionState,
+    slider_idx: int,
+    max_per_side: Optional[int],
+    rebuy_on_unload_fill: bool,
+) -> Tuple[List[int], List[int]]:
+    """
+    Возвращает индексы целевого скользящего окна вокруг ползунка `slider_idx`:
+    `(accumulate_indices, unload_indices)` в порядке удалённости от ползунка (ближайшие первыми),
+    с жёстким ограничением до `max_per_side` ордеров на каждую сторону (если задано).
+    """
+    n_levels = len(state.levels)
+    if n_levels == 0:
+        return [], []
+    s_idx = max(0, min(n_levels - 1, int(slider_idx)))
+    anchor_idx = state.anchor_index
+
+    if state.side == "LONG":
+        raw_acc = list(range(s_idx - 1, -1, -1))
+        raw_unl = list(range(s_idx + 1, n_levels))
+        if not rebuy_on_unload_fill and anchor_idx is not None:
+            raw_acc = [i for i in raw_acc if i < anchor_idx]
+    else:
+        raw_acc = list(range(s_idx + 1, n_levels))
+        raw_unl = list(range(s_idx - 1, -1, -1))
+        if not rebuy_on_unload_fill and anchor_idx is not None:
+            raw_acc = [i for i in raw_acc if i > anchor_idx]
+
+    if max_per_side is not None:
+        cap = max(1, int(max_per_side))
+        raw_acc = raw_acc[:cap]
+        raw_unl = raw_unl[:cap]
+    return raw_acc, raw_unl
+
+
+def build_center_out_order_indices(
+    state: GridPositionState,
+    slider_idx: int,
+    max_per_side: Optional[int],
+    rebuy_on_unload_fill: bool,
+) -> List[int]:
+    """Чередует уровни разгрузки и добора от ползунка к краям для плавного постепенного билда."""
+    acc_idxs, unl_idxs = select_active_window_indices(state, slider_idx, max_per_side, rebuy_on_unload_fill)
+    ordered: List[int] = []
+    for k in range(max(len(acc_idxs), len(unl_idxs))):
+        if k < len(unl_idxs):
+            ordered.append(unl_idxs[k])
+        if k < len(acc_idxs):
+            ordered.append(acc_idxs[k])
+    return ordered
+
+
+def build_active_grid_brief(
+    state: GridPositionState,
+    current_price: Optional[float],
+    max_per_side: Optional[int],
+    rebuy_on_unload_fill: bool,
+) -> ActiveGridBrief:
+    """Формирует иммутабельный ActiveGridBrief с накопленным PnL сетки, плавающим PnL и счётчиком окна лимиток."""
+    slider = state.cur_grid_index if state.cur_grid_index is not None else (state.anchor_index or 0)
+    acc_w, unl_w = select_active_window_indices(state, slider, max_per_side, rebuy_on_unload_fill)
+    return ActiveGridBrief(
+        symbol=state.symbol,
+        side=state.side,
+        cur_grid_index=state.cur_grid_index,
+        total_levels=len(state.levels),
+        lower_price=state.lower_price,
+        upper_price=state.upper_price,
+        stop_loss_price=state.stop_loss_price,
+        grid_fills_count=state.grid_fills_count,
+        realized_grid_net_usd=round(state.realized_grid_net_pnl_usd(), 4),
+        unrealized_pnl_usd=round(state.unrealized_pnl_usd(current_price), 4),
+        open_limits_count=sum(1 for lvl in state.levels if lvl.status == "OPEN"),
+        target_limits_count=len(acc_w) + len(unl_w),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,11 +130,17 @@ class GridTopologyHealer:
         rebuy_on_unload_fill: bool,
         min_notional_safety_ratio: float,
         qty_zero_epsilon: float,
+        max_active_limit_orders_per_side: Optional[int] = None,
     ):
         self.spec_manager = spec_manager
         self.rebuy_on_unload_fill = bool(rebuy_on_unload_fill)
         self.min_notional_safety_ratio = float(min_notional_safety_ratio)
         self.qty_zero_epsilon = float(qty_zero_epsilon)
+        self.max_active_limit_orders_per_side = (
+            max(1, int(max_active_limit_orders_per_side))
+            if max_active_limit_orders_per_side is not None
+            else None
+        )
 
     def _is_sl_breached(self, state: GridPositionState, current_price: float) -> bool:
         if state.stop_loss_price is None or current_price <= 0.0:
@@ -171,10 +255,14 @@ class GridTopologyHealer:
             if saved_has_order:
                 return nearest_empty
             if nearest_empty != saved_idx:
-                if nearest_empty < saved_idx and current_price <= state.levels[nearest_empty].price:
-                    return nearest_empty
-                if nearest_empty > saved_idx and current_price >= state.levels[nearest_empty].price:
-                    return nearest_empty
+                lo_m = min(saved_idx, nearest_empty) + 1
+                hi_m = max(saved_idx, nearest_empty)
+                path_clear = all(not by_level[m] for m in range(lo_m, hi_m))
+                if path_clear:
+                    if nearest_empty < saved_idx and current_price <= state.levels[nearest_empty].price:
+                        return nearest_empty
+                    if nearest_empty > saved_idx and current_price >= state.levels[nearest_empty].price:
+                        return nearest_empty
 
         return saved_idx
 
@@ -236,19 +324,26 @@ class GridTopologyHealer:
                 )
 
         plan = TopologyRepairPlan(new_cur_grid_index=new_slider, orders_to_cancel=list(unmatched_ids))
-        anchor_idx = state.anchor_index if state.anchor_index is not None else new_slider
+        target_acc, target_unload = select_active_window_indices(
+            state, new_slider, self.max_active_limit_orders_per_side, self.rebuy_on_unload_fill
+        )
+        active_window = set(target_acc) | set(target_unload)
 
-        # 1. На самом ползунке ордеров быть не должно
+        # 1. На самом ползунке и за пределами активного окна N ордеров быть не должно
         for o in by_level[new_slider]:
             plan.orders_to_cancel.append(int(o["orderId"]))
 
-        # 2. Сначала ревизуем существующие ордера на всех узлах != new_slider (сохраняем валидные, чистим дубли)
+        # 2. Ревизуем существующие ордера: сохраняем валидные в окне, снимаем вышедшие за окно и дубли
         missing_levels: List[tuple[GridLevelState, LevelRoleType, OrderSideType]] = []
         existing_unload_qty = 0.0
 
         for lvl in state.levels:
             idx = lvl.index
             if idx == new_slider:
+                continue
+            if idx not in active_window:
+                for o in by_level[idx]:
+                    plan.orders_to_cancel.append(int(o["orderId"]))
                 continue
 
             is_acc = (idx < new_slider) if state.side == "LONG" else (idx > new_slider)
@@ -257,19 +352,12 @@ class GridTopologyHealer:
                 ("BUY" if is_acc else "SELL") if state.side == "LONG" else ("SELL" if is_acc else "BUY")
             )
 
-            # Если rebuy_on_unload_fill == False, не ставим повторный откуп выше исходного anchor (для LONG)
-            skip_rebuy = (
-                (not self.rebuy_on_unload_fill)
-                and exp_role == "ACCUMULATE"
-                and ((idx >= anchor_idx) if state.side == "LONG" else (idx <= anchor_idx))
-            )
-
             slot_orders = by_level[idx]
             kept: Optional[Dict[str, Any]] = None
             for o in slot_orders:
                 oid = int(o["orderId"])
                 oside = str(o.get("side", "")).upper()
-                if not skip_rebuy and oside == exp_side and kept is None:
+                if oside == exp_side and kept is None:
                     kept = o
                 else:
                     plan.orders_to_cancel.append(oid)
@@ -280,14 +368,15 @@ class GridTopologyHealer:
                     orig_q = float(kept.get("origQty", 0.0) or 0.0)
                     exec_q = float(kept.get("executedQty", 0.0) or 0.0)
                     existing_unload_qty += max(0.0, orig_q - exec_q)
-            elif not skip_rebuy:
+            elif filled_level_index is not None and lvl.status == "FILLED" and lvl.order_id is not None:
+                # Свежее немедленное исполнение (status=FILLED до прихода ORDER_TRADE_UPDATE) не дублируем
+                continue
+            else:
                 missing_levels.append((lvl, exp_role, exp_side))
 
-        # 3. Планируем довыставление недостающих ордеров (контроль: суммарный UNLOAD <= live_position_qty)
+        # 3. Планируем довыставление недостающих ордеров в порядке от ползунка к краям
         remaining_unload_qty = max(0.0, abs(float(live_position_qty)) - existing_unload_qty)
-
-        # Сначала ближайшие к ползунку уровни получают приоритет в распределении объёма
-        missing_levels.sort(key=lambda item: abs(item[0].index - new_slider))
+        missing_levels.sort(key=lambda item: (abs(item[0].index - new_slider), 0 if item[1] == "UNLOAD" else 1, item[0].index))
 
         for lvl, exp_role, exp_side in missing_levels:
             # Для ACCUMULATE требуем строго пассивную цену (не докупаем хуже уровня).
@@ -301,7 +390,10 @@ class GridTopologyHealer:
             else:
                 if remaining_unload_qty <= self.qty_zero_epsilon:
                     continue
-                target_q = lvl.base_qty if lvl.base_qty > 0.0 else (state.single_level_qty or 0.0)
+                if final_edge_idx is not None and lvl.index == final_edge_idx and lvl.order_qty > 0.0:
+                    target_q = lvl.order_qty
+                else:
+                    target_q = lvl.base_qty if lvl.base_qty > 0.0 else (state.single_level_qty or 0.0)
                 alloc_q = min(target_q, remaining_unload_qty)
                 qty = self.spec_manager.round_qty(state.symbol, alloc_q)
                 if qty <= 0.0:
@@ -325,5 +417,7 @@ class GridTopologyHealer:
                 )
             )
 
-        plan.orders_to_place.sort(key=lambda x: x.level_index)
+        plan.orders_to_place.sort(
+            key=lambda x: (abs(x.level_index - new_slider), 0 if x.role == "UNLOAD" else 1, x.level_index)
+        )
         return plan

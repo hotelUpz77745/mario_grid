@@ -10,7 +10,7 @@ from pathlib import Path
 
 os.environ["MARIOGRID_SILENT"] = "1"
 
-from MarioGridBot.CORE.config_loader import BinanceFuturesConfig, StrictConfigLoader
+from MarioGridBot.CORE.config_loader import BinanceFuturesConfig, OrderPlacementConfig, StrictConfigLoader
 from MarioGridBot.CORE.MARKOV.signal_engine import MarkovSignalEngine
 from MarioGridBot.CORE.models import Candle
 
@@ -48,8 +48,12 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
         self.assertAlmostEqual(p.grid.max_sl_span_ratio, 0.30, places=8)
         self.assertEqual(p.grid.rebuild_interval_days, 3)
         self.assertEqual(p.grid.rebuild_anchor_mode, "current_price")
+        self.assertEqual(p.grid.max_active_limit_orders_per_side, 5)
         self.assertTrue(p.grid.sl_ratchet_only)
         self.assertTrue(p.grid.rebuy_on_unload_fill)
+        pl_cfg = OrderPlacementConfig.from_dict(app_cfg["order_placement"])
+        self.assertEqual(pl_cfg.batch_chunk_size, 1)
+        self.assertAlmostEqual(pl_cfg.rate_limit_retry_delay_sec, 0.02, places=6)
         self.assertEqual(p.sizing.mode, "risk_parity_grid")
         self.assertAlmostEqual(p.sizing.risk_per_trade_equity_ratio or 0.0, 0.015, places=8)
         self.assertAlmostEqual(p.sizing.risk_per_trade_usd, 15.0, places=8)

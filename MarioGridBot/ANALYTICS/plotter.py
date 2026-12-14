@@ -34,6 +34,7 @@ def generate_equity_curve(
     start_b = float(st["start_balance_usd"])
     cur_eq = float(st["current_equity_usd"])
     realized = float(st["realized_pnl_usd"])
+    open_grid_real = float(st.get("open_realized_grid_pnl_usd", 0.0))
     unrealized = float(st["unrealized_pnl_usd"])
     net_pnl = float(st["net_pnl_usd"])
     roi_pct = float(st["roi_pct"])
@@ -126,7 +127,7 @@ def generate_equity_curve(
         stats_box = (
             f"ИТОГИ MARIOGRID:\n"
             f"• Net PnL: {net_pnl:+.2f} USDT ({roi_pct:+.2f}%)\n"
-            f"• Real / Float: {realized:+.2f} / {unrealized:+.2f} USDT\n"
+            f"• Real (закр./сетка) / Float: {realized:+.2f} ({open_grid_real:+.2f}) / {unrealized:+.2f} USDT\n"
             f"• ATH: {ath_val:,.2f} USDT ({peak_roi:+.2f}%)\n"
             f"• MaxDD: {max_dd_pct:.2f}% (-{max_dd_usd:.2f} USDT)\n"
             f"• Циклов: {cycles_total} (WR {winrate_pct:.1f}%) | Сработок сетки: {grid_fills}"

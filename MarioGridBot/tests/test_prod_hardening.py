@@ -80,13 +80,17 @@ class FaultyMockExchange(MockBinanceExchange):
 
 class TestProductionHardening(unittest.IsolatedAsyncioTestCase):
     def _build_stack(
-        self, tmp_dir: Path
+        self, tmp_dir: Path, max_active_limit_orders_per_side: Optional[int] = 5
     ) -> Tuple[PositionLifecycleFSM, ExchangeReconciler, FaultyMockExchange, GridAnalyticsManager, BinanceUserDataStream]:
         app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
         slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_main"])
         slot_cfg["symbols"] = ["SOLUSDT"]
         passport = StrictConfigLoader.load_strategy_passport(
             STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "hardening_slot", slot_cfg
+        )
+        passport = dataclasses.replace(
+            passport,
+            grid=dataclasses.replace(passport.grid, max_active_limit_orders_per_side=max_active_limit_orders_per_side),
         )
         specs = SpecManager(
             specs_cfg={"SOLUSDT": {"tick_size": "0.01", "step_size": "0.01", "min_qty": "0.01", "min_notional_usd": 5.0}}
@@ -102,7 +106,13 @@ class TestProductionHardening(unittest.IsolatedAsyncioTestCase):
             runtime_store=store,
             grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
             grid_validator=GridValidator(specs, min_notional_safety_ratio=0.05),
-            topology_healer=GridTopologyHealer(specs, True, 0.05, 1e-8),
+            topology_healer=GridTopologyHealer(
+                specs,
+                True,
+                0.05,
+                1e-8,
+                max_active_limit_orders_per_side=passport.grid.max_active_limit_orders_per_side,
+            ),
             analytics=analytics,
             qty_zero_epsilon=1e-8,
             taker_fee_rate=0.0005,
@@ -223,7 +233,9 @@ class TestProductionHardening(unittest.IsolatedAsyncioTestCase):
     async def test_account_update_before_order_trade_update_prevents_double_qty_and_preserves_edge_tp(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             # Кейс 1: ACCOUNT_UPDATE пришёл РАНЬШЕ ORDER_TRADE_UPDATE на закупке (проверяем и с REST, и без REST)
-            fsm, _, ex, analytics, uds = self._build_stack(Path(td) / "race_buy")
+            fsm, _, ex, analytics, uds = self._build_stack(
+                Path(td) / "race_buy", max_active_limit_orders_per_side=None
+            )
             await fsm.handle_markov_signal(self._sig(), [])
             st = fsm.states["SOLUSDT"]["LONG"]
             anchor = st.cur_grid_index
