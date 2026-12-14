@@ -85,6 +85,7 @@ def build_active_grid_brief(
         unrealized_pnl_usd=round(state.unrealized_pnl_usd(current_price), 4),
         open_limits_count=sum(1 for lvl in state.levels if lvl.status == "OPEN"),
         target_limits_count=len(acc_w) + len(unl_w),
+        peels_count=state.peels_count,
     )
 
 

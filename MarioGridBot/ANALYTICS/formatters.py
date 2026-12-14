@@ -45,6 +45,31 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         if open_fills > 0
         else f"<b>{closed_fills}</b>"
     )
+    closed_peels = int(state.get("peels_total", 0))
+    open_peels = int(state.get("open_peels_total", 0))
+    total_peels = closed_peels + open_peels
+    peels_str = (
+        f"<b>{total_peels}</b> (закр: <code>{closed_peels}</code> | акт: <code>{open_peels}</code>)"
+        if open_peels > 0
+        else f"<b>{closed_peels}</b>"
+    )
+    active_detail = state.get("active_grids_detail") or []
+    pos_lines: List[str] = []
+    if active_detail:
+        pos_lines.append("")
+        pos_lines.append("📌 <b>Позиции (пиллинг / сетка):</b>")
+        for g in active_detail:
+            emoji = "🟢" if g["side"] == "LONG" else "🔴"
+            peels = int(g.get("peels_count", 0))
+            fills = int(g.get("grid_fills_count", 0))
+            real_net = float(g.get("realized_grid_net_usd", 0.0))
+            tot_v = float(g.get("total_cycle_pnl_usd", real_net + float(g.get("unrealized_pnl_usd", 0.0))))
+            pos_lines.append(
+                f"• {emoji} <code>{g['symbol']}</code> {g['side']}: "
+                f"пиллинг <b>{peels}</b> (fills <code>{fills}</code>) | "
+                f"Сеткой <b>${real_net:+.2f}</b> | Σ <b>${tot_v:+.2f}</b>"
+            )
+    pos_block = ("\n" + "\n".join(pos_lines)) if pos_lines else ""
     return (
         f"📊 <b>MarioGrid Analytics</b> (<code>{state['slot_id']}</code>)\n"
         f"Паспорт: <code>{state['strategy_id']}</code>\n"
@@ -55,9 +80,10 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         f"🏆 ATH: <code>${peak_eq:,.2f}</code> (<code>{peak_roi:+.2f}%</code>) | MinEq: <code>${state['min_equity_usd']:,.2f}</code>\n"
         f"MaxDD: <code>{state['max_drawdown_pct']:.2f}%</code> (<code>${state['max_drawdown_usd']:,.2f}</code>)\n"
         f"Циклов: <b>{state['cycles_total']}</b> | WR: <b>{state['winrate_pct']:.1f}%</b> | PF: <b>{state['profit_factor']:.2f}</b>\n"
-        f"Сработок сетки (Ping-Pong): {fills_str}\n"
+        f"Пиллинг (Ping-Pong): {peels_str} | Fills: {fills_str}\n"
         f"Комиссии: <code>-${abs(state['total_fees_usd']):,.2f}</code> | Funding: <code>${state['total_funding_usd']:+,.2f}</code>\n"
         f"Активных сеток: <b>{open_l + open_s}</b> (<code>{open_l}L / {open_s}S</code>)"
+        f"{pos_block}"
         f"{ex_line}\n"
         f"🕒 <i>Обновлено: {upd_str}</i>"
     )
@@ -77,11 +103,15 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
             real_net = float(g.get("realized_grid_net_usd", 0.0))
             unr_v = float(g.get("unrealized_pnl_usd", 0.0))
             tot_v = float(g.get("total_cycle_pnl_usd", real_net + unr_v))
+            fills = int(g.get("grid_fills_count", 0))
+            peels = int(g.get("peels_count", 0))
+            acc = int(g.get("accumulate_fills_count", max(0, fills - peels)))
             lines.append(
                 f"\n{emoji} <b>{g['symbol']} {g['side']}</b> [<code>L{cur_idx}/{tot}</code> | lim: <code>{g['open_limits']}</code>]\n"
                 f"  Цена: <code>{_fmt_num(g['cur_price'])}</code> | Avg: <code>{_fmt_num(g['avg_entry_price'])}</code> | Qty: <code>{_fmt_num(g['position_qty'])}</code>\n"
                 f"  Диапазон: <code>{_fmt_num(g['lower_price'])} .. {_fmt_num(g['upper_price'])}</code> | SL: <code>{_fmt_num(g['stop_loss_price'])}</code>\n"
-                f"  Fills: <code>{g['grid_fills_count']}</code> | Сеткой: <b>${real_net:+.2f}</b> | Float: <b>${unr_v:+.2f}</b> | Σ: <b>${tot_v:+.2f}</b>"
+                f"  Пиллинг (Ping-Pong): <b>{peels}</b> (добор: <code>{acc}</code> | fills: <code>{fills}</code>)\n"
+                f"  Сеткой: <b>${real_net:+.2f}</b> | Float: <b>${unr_v:+.2f}</b> | Σ: <b>${tot_v:+.2f}</b>"
             )
 
     per_coin = state.get("per_coin") or {}
@@ -91,8 +121,9 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
         lines.append("\n🪙 <b>Итоги по монетам:</b>")
         for sym, c in traded:
             wr = (c["wins"] / c["cycles"] * 100.0) if c["cycles"] > 0 else 0.0
+            c_peels = int(c.get("peels", 0))
             lines.append(
                 f"• <code>{sym}</code>: <b>${c['net_pnl_usd']:+.2f}</b> "
-                f"(циклов: {c['cycles']}, WR: {wr:.0f}%, fills: {c['grid_fills']}, SL: {c['sl_count']})"
+                f"(циклов: {c['cycles']}, WR: {wr:.0f}%, пиллинг: {c_peels}, fills: {c['grid_fills']}, SL: {c['sl_count']})"
             )
     return "\n".join(lines)

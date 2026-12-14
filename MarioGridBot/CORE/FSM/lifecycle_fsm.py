@@ -175,7 +175,7 @@ class PositionLifecycleFSM:
             self.analytics.update_active_grids(self.get_active_states(), self.last_prices, eq_after)
             self.analytics.flush()
         self.logger.info(
-            f"[{sym}][{record.side}] CYCLE CLOSED ({record.exit_reason}) | fills={record.grid_fills_count} "
+            f"[{sym}][{record.side}] CYCLE CLOSED ({record.exit_reason}) | peels={record.peels_count}/{record.grid_fills_count} "
             f"net=${record.net_pnl_usd:+.2f} | {record.exit_detail}"
         )
         if recorded:
@@ -424,20 +424,13 @@ class PositionLifecycleFSM:
 
             exec_qty = event.executed_qty if event.executed_qty > 0.0 else level.order_qty
             fill_px = event.avg_price if event.avg_price > 0.0 else (event.price if event.price > 0.0 else level.price)
-
-            level.status = "FILLED"
-            level.order_id = None
-            level.filled_qty = exec_qty
-            level.avg_fill_price = fill_px
-            level.fills_count += 1
-            state.cur_grid_index = level.index
-            state.grid_fills_count += 1
-            state.realized_grid_pnl_usd += event.realized_pnl_usd
-            if event.commission_asset in ("USDT", "BUSD", "USDC", ""):
-                state.accrued_fees_usd += abs(event.commission_amount)
-
             is_open_fill = (side == "LONG" and event.order_side == "BUY") or (
                 side == "SHORT" and event.order_side == "SELL"
+            )
+            state.record_level_fill(
+                level, exec_qty, fill_px, is_unload=(not is_open_fill),
+                realized_pnl_usd=event.realized_pnl_usd,
+                fee_asset=event.commission_asset, fee_amount=event.commission_amount,
             )
             if level.index == state.final_unload_edge_index():
                 await self._close_side_locked(state, fill_px, "EDGE_TP", "", is_edge=True)
@@ -496,10 +489,12 @@ class PositionLifecycleFSM:
                     )
                     if edge_order_gone:
                         reason = "EDGE_TP"
-                        state.cur_grid_index = edge_idx
-                        edge_lvl.status = "FILLED"
-                        edge_lvl.order_id = None
-                        state.grid_fills_count += 1
+                        state.record_level_fill(
+                            edge_lvl,
+                            float(edge_lvl.filled_qty or edge_lvl.order_qty),
+                            float(edge_lvl.avg_fill_price or edge_lvl.price),
+                            is_unload=True,
+                        )
                         detail = f"Final unload edge L{edge_idx} completed (ACCOUNT_UPDATE arrived first)"
 
                 exit_px = self.last_prices.get(sym, state.avg_entry_price or state.entry_price or 0.0)

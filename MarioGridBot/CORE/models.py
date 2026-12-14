@@ -172,6 +172,7 @@ class GridPositionState:
 
     # Оперативные счётчики текущего цикла
     grid_fills_count: int = 0
+    peels_count: int = 0
     realized_grid_pnl_usd: float = 0.0
     accrued_fees_usd: float = 0.0
     exit_reason: Optional[ExitReasonType] = None
@@ -218,6 +219,30 @@ class GridPositionState:
     def realized_grid_net_pnl_usd(self) -> float:
         """Накопленный сеткой реализованный PnL (нетто за вычетом уже учтённых комиссий активного цикла)."""
         return float(self.realized_grid_pnl_usd) - float(self.accrued_fees_usd)
+
+    def record_level_fill(
+        self,
+        level: GridLevelState,
+        exec_qty: float,
+        fill_px: float,
+        is_unload: bool,
+        realized_pnl_usd: float = 0.0,
+        fee_asset: str = "",
+        fee_amount: float = 0.0,
+    ) -> None:
+        """Фиксирует полное исполнение уровня сетки, продвигает ползунок и инкрементирует пиллинг при разгрузке."""
+        level.status = "FILLED"
+        level.order_id = None
+        level.filled_qty = float(exec_qty)
+        level.avg_fill_price = float(fill_px)
+        level.fills_count += 1
+        self.cur_grid_index = level.index
+        self.grid_fills_count += 1
+        if is_unload:
+            self.peels_count += 1
+        self.realized_grid_pnl_usd += float(realized_pnl_usd)
+        if fee_asset in ("USDT", "BUSD", "USDC", ""):
+            self.accrued_fees_usd += abs(float(fee_amount))
 
     def unrealized_pnl_usd(self, current_price: Optional[float]) -> float:
         """Текущий плавающий PnL остаточной позиции при цене current_price."""
@@ -347,6 +372,7 @@ class GridPositionState:
         self.last_rebuild_ts_ms = None
         self.rebuilds_count = 0
         self.grid_fills_count = 0
+        self.peels_count = 0
         self.realized_grid_pnl_usd = 0.0
         self.accrued_fees_usd = 0.0
         self.exit_reason = None
@@ -382,6 +408,7 @@ class GridPositionState:
             "last_rebuild_ts_ms": self.last_rebuild_ts_ms,
             "rebuilds_count": int(self.rebuilds_count),
             "grid_fills_count": int(self.grid_fills_count),
+            "peels_count": int(self.peels_count),
             "realized_grid_pnl_usd": round(float(self.realized_grid_pnl_usd), 6),
             "accrued_fees_usd": round(float(self.accrued_fees_usd), 6),
             "exit_reason": self.exit_reason,
@@ -429,6 +456,7 @@ class GridPositionState:
             ),
             rebuilds_count=int(raw.get("rebuilds_count", 0)),
             grid_fills_count=int(raw["grid_fills_count"]),
+            peels_count=int(raw.get("peels_count", 0)),
             realized_grid_pnl_usd=float(raw["realized_grid_pnl_usd"]),
             accrued_fees_usd=float(raw["accrued_fees_usd"]),
             exit_reason=raw["exit_reason"],
@@ -463,3 +491,4 @@ class CycleRecord:
     initial_entry_qty: float = 0.0
     initial_sl_risk_usd: float = 0.0
     rebuilds_count: int = 0
+    peels_count: int = 0

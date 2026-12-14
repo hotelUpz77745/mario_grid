@@ -262,4 +262,5 @@ class CycleFinalizer:
             initial_entry_qty=float(state.initial_entry_qty or 0.0),
             initial_sl_risk_usd=float(state.initial_sl_risk_usd or 0.0),
             rebuilds_count=int(state.rebuilds_count),
+            peels_count=int(state.peels_count),
         )

@@ -125,6 +125,7 @@ class ActiveGridBrief:
     unrealized_pnl_usd: float = 0.0
     open_limits_count: int = 0
     target_limits_count: int = 0
+    peels_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

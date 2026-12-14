@@ -50,7 +50,7 @@ class GridAnalyticsManager:
 
     @staticmethod
     def _empty_coin() -> Dict[str, Any]:
-        return {"cycles": 0, "wins": 0, "grid_fills": 0, "net_pnl_usd": 0.0, "fees_usd": 0.0, "sl_count": 0}
+        return {"cycles": 0, "wins": 0, "peels": 0, "grid_fills": 0, "net_pnl_usd": 0.0, "fees_usd": 0.0, "sl_count": 0}
 
     def _load_or_init(self, symbols: List[str]) -> Dict[str, Any]:
         now_ms = int(time.time() * 1000)
@@ -64,8 +64,13 @@ class GridAnalyticsManager:
             loaded.setdefault("open_accrued_fees_usd", 0.0)
             loaded.setdefault("open_realized_grid_pnl_usd", 0.0)
             loaded.setdefault("open_grid_fills_total", 0)
+            loaded.setdefault("open_peels_total", 0)
+            loaded.setdefault("peels_total", 0)
             for sym in symbols:
                 loaded["per_coin"].setdefault(sym.upper(), self._empty_coin())
+            for coin_data in loaded["per_coin"].values():
+                if isinstance(coin_data, dict):
+                    coin_data.setdefault("peels", 0)
             return loaded
         return {
             "slot_id": self.slot_id,
@@ -79,6 +84,7 @@ class GridAnalyticsManager:
             "open_accrued_fees_usd": 0.0,
             "open_realized_grid_pnl_usd": 0.0,
             "open_grid_fills_total": 0,
+            "open_peels_total": 0,
             "unrealized_pnl_usd": 0.0,
             "net_pnl_usd": 0.0,
             "roi_pct": 0.0,
@@ -95,6 +101,7 @@ class GridAnalyticsManager:
             "gross_losses_usd": 0.0,
             "profit_factor": 0.0,
             "grid_fills_total": 0,
+            "peels_total": 0,
             "total_fees_usd": 0.0,
             "total_funding_usd": 0.0,
             "open_long_grids": 0,
@@ -120,6 +127,7 @@ class GridAnalyticsManager:
 
         st["cycles_total"] += 1
         st["grid_fills_total"] += int(record.grid_fills_count)
+        st["peels_total"] = int(st.get("peels_total", 0)) + int(record.peels_count)
         st["realized_pnl_usd"] = round(float(st["realized_pnl_usd"]) + record.net_pnl_usd, 4)
         st["total_fees_usd"] = round(float(st["total_fees_usd"]) + abs(record.fees_usd), 4)
         st["total_funding_usd"] = round(float(st["total_funding_usd"]) + record.funding_usd, 4)
@@ -143,6 +151,7 @@ class GridAnalyticsManager:
         if record.net_pnl_usd > 0.0:
             coin["wins"] += 1
         coin["grid_fills"] += int(record.grid_fills_count)
+        coin["peels"] = int(coin.get("peels", 0)) + int(record.peels_count)
         coin["net_pnl_usd"] = round(float(coin["net_pnl_usd"]) + record.net_pnl_usd, 4)
         coin["fees_usd"] = round(float(coin["fees_usd"]) + abs(record.fees_usd), 4)
         if record.exit_reason == "STOP_LOSS":
@@ -193,6 +202,8 @@ class GridAnalyticsManager:
                     "total_levels": len(gs.levels),
                     "open_limits": sum(1 for lvl in gs.levels if lvl.status == "OPEN"),
                     "grid_fills_count": gs.grid_fills_count,
+                    "peels_count": int(gs.peels_count),
+                    "accumulate_fills_count": max(0, int(gs.grid_fills_count) - int(gs.peels_count)),
                     "realized_grid_pnl_usd": round(float(gs.realized_grid_pnl_usd), 4),
                     "accrued_fees_usd": round(float(gs.accrued_fees_usd), 4),
                     "realized_grid_net_usd": round(grid_net, 4),
@@ -210,6 +221,7 @@ class GridAnalyticsManager:
         st["open_accrued_fees_usd"] = round(open_grid_fees, 4)
         st["open_realized_grid_pnl_usd"] = round(open_grid_net_sum, 4)
         st["open_grid_fills_total"] = sum(int(gs.grid_fills_count) for gs in active_states)
+        st["open_peels_total"] = sum(int(gs.peels_count) for gs in active_states)
         st["unrealized_pnl_usd"] = round(total_unr, 4)
         st["active_grids_detail"] = details
         self._update_equity_extrema(current_equity_usd)

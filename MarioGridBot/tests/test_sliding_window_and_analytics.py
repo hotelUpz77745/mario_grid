@@ -263,7 +263,101 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
             await fsm.check_stop_losses()
             self.assertAlmostEqual(analytics.state["open_realized_grid_pnl_usd"], 0.0, places=6)
             self.assertEqual(analytics.state["open_grid_fills_total"], 0)
+            self.assertEqual(analytics.state["open_peels_total"], 0)
+            self.assertEqual(analytics.state["peels_total"], 1)
+            self.assertEqual(analytics.state["per_coin"]["SOLUSDT"]["peels"], 1)
             self.assertAlmostEqual(fsm.get_equity_usd(), fsm.realized_balance_usd, places=6)
+
+    async def test_peels_count_tracks_ping_pong_unloads_per_position_and_migrates_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
+            slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_main"])
+            slot_cfg["symbols"] = ["SOLUSDT"]
+            passport = StrictConfigLoader.load_strategy_passport(
+                STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "peels_slot", slot_cfg
+            )
+            specs = SpecManager(
+                specs_cfg={"SOLUSDT": {"tick_size": "0.01", "step_size": "0.01", "min_qty": "0.01", "min_notional_usd": 5.0}}
+            )
+            ex = MockBinanceExchange()
+            an_store = JsonCsvAnalyticsStore("peels_slot", Path(td) / "analytics", 300, 30.0)
+            analytics = GridAnalyticsManager("peels_slot", passport.strategy_id, 1000.0, ["SOLUSDT"], an_store, 0.0)
+            fsm = PositionLifecycleFSM(
+                passport=passport,
+                broker=ex,
+                spec_manager=specs,
+                runtime_store=RuntimeStateStore(Path(td) / "rt"),
+                grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
+                grid_validator=GridValidator(specs, 0.05),
+                topology_healer=GridTopologyHealer(specs, True, 0.05, 1e-8, max_active_limit_orders_per_side=5),
+                analytics=analytics,
+                qty_zero_epsilon=1e-8,
+                taker_fee_rate=0.0005,
+                order_placement_cfg=OrderPlacementConfig.instant(),
+            )
+            fsm.set_trading_enabled(True)
+            fsm.on_price_tick("SOLUSDT", 100.0)
+            sig = MarkovSignalEvent("SOLUSDT", "LONG", 1_700_000_000_000, 100.0, "BULL", 0.5, 0.85, 1.0, 2.0, 0.35)
+            await fsm.handle_markov_signal(sig, [])
+
+            st = fsm.states["SOLUSDT"]["LONG"]
+            anchor = st.cur_grid_index
+            assert anchor is not None and anchor >= 1
+            uds = BinanceUserDataStream(
+                "t", "https://fapi.binance.com", "wss://fstream.binance.com",
+                UserDataStreamConfig(1500.0, 15.0, 30.0, 2.0), ["SOLUSDT"],
+                fsm.on_position_update, fsm.on_order_trade_update,
+            )
+
+            # 1) Добор (ACCUMULATE BUY) НЕ считается пиллингом: peels_count остаётся 0, grid_fills_count == 1
+            buy_lvl = st.levels[anchor - 1]
+            assert buy_lvl.order_id is not None
+            ex.prices["SOLUSDT"] = buy_lvl.price
+            fsm.on_price_tick("SOLUSDT", buy_lvl.price)
+            await uds.dispatch_raw_event(ex.simulate_limit_fill_payload(buy_lvl.order_id, realized_pnl=0.0))
+            self.assertEqual(st.grid_fills_count, 1)
+            self.assertEqual(st.peels_count, 0)
+            self.assertEqual(analytics.state["open_grid_fills_total"], 1)
+            self.assertEqual(analytics.state["open_peels_total"], 0)
+            self.assertEqual(analytics.state["active_grids_detail"][0]["peels_count"], 0)
+            self.assertEqual(analytics.state["active_grids_detail"][0]["accumulate_fills_count"], 1)
+
+            # 2) Отскок обратно вверх (Ping-Pong UNLOAD на anchor, даже при blended rp=0.0) -> пиллинг = 1!
+            unload_lvl = st.levels[anchor]
+            assert unload_lvl.order_id is not None
+            ex.prices["SOLUSDT"] = unload_lvl.price
+            fsm.on_price_tick("SOLUSDT", unload_lvl.price)
+            await uds.dispatch_raw_event(ex.simulate_limit_fill_payload(unload_lvl.order_id, realized_pnl=0.0))
+            self.assertEqual(st.grid_fills_count, 2)
+            self.assertEqual(st.peels_count, 1)
+
+            # 3) Второй Ping-Pong пиллинг на L[anchor + 1] -> пиллинг = 2!
+            unload_lvl2 = st.levels[anchor + 1]
+            assert unload_lvl2.order_id is not None
+            ex.prices["SOLUSDT"] = unload_lvl2.price
+            fsm.on_price_tick("SOLUSDT", unload_lvl2.price)
+            await uds.dispatch_raw_event(ex.simulate_limit_fill_payload(unload_lvl2.order_id, realized_pnl=5.5))
+            self.assertEqual(st.grid_fills_count, 3)
+            self.assertEqual(st.peels_count, 2)
+            self.assertEqual(analytics.state["open_peels_total"], 2)
+
+            dash_html = format_analytics_dashboard_html(analytics.state)
+            grids_html = format_active_grids_html(analytics.state)
+            brief = build_active_grid_brief(st, unload_lvl2.price, 5, True)
+            self.assertEqual(brief.peels_count, 2)
+            self.assertIn("Позиции (пиллинг / сетка)", dash_html)
+            self.assertIn("пиллинг <b>2</b>", dash_html)
+            self.assertIn("Пиллинг (Ping-Pong): <b>2</b> (добор: <code>1</code> | fills: <code>3</code>)", grids_html)
+
+            # 4) Миграция старого runtime/analytics JSON без полей peels_count/peels_total
+            legacy_state_dict = st.to_dict()
+            legacy_state_dict.pop("peels_count")
+            restored = type(st).from_dict(legacy_state_dict)
+            self.assertEqual(restored.peels_count, 0)
+            legacy_an = dict(analytics.state)
+            legacy_an.pop("peels_total")
+            legacy_an.pop("open_peels_total")
+            self.assertIn("Пиллинг (Ping-Pong):", format_analytics_dashboard_html(legacy_an))
 
 
 if __name__ == "__main__":
