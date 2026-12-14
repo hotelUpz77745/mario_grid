@@ -25,9 +25,11 @@ from MarioGridBot.CORE.config_loader import (
     StrategyPassport,
     StrictConfigLoader,
     UserDataStreamConfig,
+    WatchdogConfig,
     WsPriceStreamConfig,
 )
 from MarioGridBot.CORE.events import DomainEvent, PriceTick, StatusSnapshot
+from MarioGridBot.CORE.watchdog import MarioGridWatchdog
 from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
 from MarioGridBot.CORE.FSM.reconciler import ExchangeReconciler
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
@@ -45,7 +47,7 @@ from MarioGridBot.STORAGE.json_io import atomic_write_json
 from MarioGridBot.STORAGE.runtime_store import RuntimeStateStore
 from MarioGridBot.STORAGE.spec_cache_store import JsonSpecCacheStore
 from MarioGridBot.TG.alert_formatter import format_domain_event_html
-from MarioGridBot.TG.tg_adapter import TelegramAdapter, resolve_tg_token_from_env
+from MarioGridBot.TG.tg_adapter import TelegramAdapter, create_tg_heartbeat_callback, resolve_tg_token_from_env
 from MarioGridBot.TG.tg_receiver import MarioGridTelegramReceiver
 
 
@@ -86,6 +88,7 @@ class MarioGridRuntime:
         public_client: BinanceFuturesAsyncClient,
         tg_adapter: Optional[TelegramAdapter],
         tg_receiver: Optional[MarioGridTelegramReceiver],
+        watchdog: Optional[MarioGridWatchdog] = None,
     ):
         self.logger = UnifiedLogger("MarioGridRuntime")
         self.app_cfg = app_cfg
@@ -99,6 +102,7 @@ class MarioGridRuntime:
         self.public_client = public_client
         self.tg_adapter = tg_adapter
         self.tg_receiver = tg_receiver
+        self.watchdog = watchdog
 
         app_sec = app_cfg["app"]
         self.game_loop_interval_sec: float = float(app_sec["game_loop_interval_sec"])
@@ -152,8 +156,12 @@ class MarioGridRuntime:
 
     def get_status_snapshot(self) -> StatusSnapshot:
         price_ok = bool(self.price_stream.ready.is_set())
+        wd_on, wd_loop, wd_ws = MarioGridWatchdog.snapshot_metrics(self.watchdog)
         if not self.slots:
-            return StatusSnapshot(self.is_paused, price_ok, self.game_loop_interval_sec)
+            return StatusSnapshot(
+                self.is_paused, price_ok, self.game_loop_interval_sec,
+                watchdog_enabled=wd_on, watchdog_loop_age_sec=wd_loop, watchdog_ws_silence_sec=wd_ws,
+            )
         slot = self.slots[0]
         p = slot.passport
         briefs = [
@@ -180,6 +188,9 @@ class MarioGridRuntime:
             equity_usd=slot.fsm.get_equity_usd(),
             max_open_grids=p.max_open_grids,
             active_grids=briefs,
+            watchdog_enabled=wd_on,
+            watchdog_loop_age_sec=wd_loop,
+            watchdog_ws_silence_sec=wd_ws,
         )
 
     def get_primary_analytics_state(self) -> Optional[Dict[str, Any]]:
@@ -259,6 +270,7 @@ class MarioGridRuntime:
         runtime_store = RuntimeStateStore(runtime_dir=(b_dir / str(app_cfg["paths"]["runtime_dir"])).resolve())
         analytics_dir = (b_dir / str(app_cfg["paths"]["analytics_dir"])).resolve()
 
+        wd_cfg = WatchdogConfig.from_dict(app_cfg["watchdog"])
         tg_cfg = app_cfg["telegram"]
         tg_enabled = bool(tg_cfg["enabled"])
         allowed_users = [int(u) for u in tg_cfg["allowed_users"]]
@@ -271,6 +283,12 @@ class MarioGridRuntime:
         def _sink(ev: DomainEvent) -> None:
             if runtime_ref[0] is not None:
                 runtime_ref[0]._on_domain_event(ev)
+
+        hb_cb = create_tg_heartbeat_callback(
+            tg_adapter, str(app_cfg["app"]["name"]), wd_cfg.heartbeat_autodelete_sec,
+            lambda: runtime_ref[0].get_status_snapshot() if runtime_ref[0] is not None else None,
+        )
+        watchdog = MarioGridWatchdog(wd_cfg, on_event=_sink, on_heartbeat=hb_cb)
 
         slots: List[GridStrategySlot] = []
         all_symbols: set[str] = set()
@@ -370,7 +388,7 @@ class MarioGridRuntime:
         public_client = BinanceFuturesAsyncClient(bf_cfg, "PUBLIC", "PUBLIC", api_key="", api_secret="")
 
         rt = cls(
-            app_cfg, cfg_path, b_dir, bf_cfg, spec_manager, runtime_store, slots, price_stream, public_client, tg_adapter, None
+            app_cfg, cfg_path, b_dir, bf_cfg, spec_manager, runtime_store, slots, price_stream, public_client, tg_adapter, None, watchdog=watchdog
         )
         runtime_ref[0] = rt
         if tg_enabled:
@@ -455,6 +473,8 @@ class MarioGridRuntime:
         return total_bars
 
     async def on_price_tick(self, tick: PriceTick) -> None:
+        if self.watchdog is not None:
+            self.watchdog.record_price_tick()
         sym = tick.symbol
         for slot in self.slots:
             if sym in slot.passport.symbols:
@@ -503,6 +523,8 @@ class MarioGridRuntime:
     async def _game_loop(self) -> None:
         last_reconcile = time.monotonic()
         while self.is_running:
+            if self.watchdog is not None:
+                self.watchdog.beat_game_loop()
             try:
                 for slot in self.slots:
                     await slot.fsm.check_stop_losses()
@@ -534,6 +556,8 @@ class MarioGridRuntime:
                 tasks.append(asyncio.create_task(self.tg_receiver.start(), name="mg_tg_receiver"))
             await self.warmup_and_reconcile()
             self._warming_up = False
+            if self.watchdog is not None:
+                await self.watchdog.start()
             for slot in self.slots:
                 slot.fsm.set_trading_enabled(not self.is_paused)
             tasks.extend(
@@ -555,6 +579,8 @@ class MarioGridRuntime:
         finally:
             self._warming_up = False
             self.is_running = False
+            if self.watchdog is not None:
+                await self.watchdog.stop()
             self.price_stream.stop()
             for slot in self.slots:
                 slot.user_stream.stop()

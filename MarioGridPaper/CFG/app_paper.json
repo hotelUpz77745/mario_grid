@@ -108,6 +108,20 @@
         "rate_limit_max_retries": 2,
         "_desc_rate_limit_max_retries": "Количество быстрых ретраев по 20 мс (паритет с PROD)"
     },
+    "watchdog": {
+        "enabled": true,
+        "_desc_enabled": "true = включить сторожевой мониторинг 0.1s лупы/WS и тихий Telegram Heartbeat",
+        "loop_timeout_sec": 60.0,
+        "_desc_loop_timeout_sec": "Порог тишины _game_loop в секундах перед алертом зависания (60.0 = 1 мин)",
+        "ws_silence_timeout_sec": 60.0,
+        "_desc_ws_silence_timeout_sec": "Порог тишины потока цен Price WS в секундах перед алертом (60.0 = 1 мин)",
+        "check_interval_sec": 10.0,
+        "_desc_check_interval_sec": "Период проверки сторожевого таймера в секундах",
+        "heartbeat_interval_sec": 300.0,
+        "_desc_heartbeat_interval_sec": "Период тихого обновления/отправки Telegram Heartbeat (300.0 = 5 мин)",
+        "heartbeat_autodelete_sec": 600.0,
+        "_desc_heartbeat_autodelete_sec": "Через сколько секунд пересоздать Heartbeat-сообщение с удалением старого (600.0 = 10 мин)"
+    },
     "telegram": {
         "enabled": true,
         "_desc_enabled": "true = включить Telegram-панель управления бумажным ботом; false = выключить",

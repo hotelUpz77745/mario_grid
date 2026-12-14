@@ -375,6 +375,38 @@ class GridConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class WatchdogConfig:
+    """Строгая конфигурация сторожевого таймера лупы/WS и тихого Telegram Heartbeat."""
+
+    enabled: bool
+    loop_timeout_sec: float
+    ws_silence_timeout_sec: float
+    check_interval_sec: float
+    heartbeat_interval_sec: float
+    heartbeat_autodelete_sec: float
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "WatchdogConfig":
+        loop_timeout = float(raw["loop_timeout_sec"])
+        ws_timeout = float(raw["ws_silence_timeout_sec"])
+        check_iv = float(raw["check_interval_sec"])
+        hb_iv = float(raw["heartbeat_interval_sec"])
+        hb_del = float(raw["heartbeat_autodelete_sec"])
+        if loop_timeout <= 0.0 or ws_timeout <= 0.0 or check_iv <= 0.0:
+            raise ValueError("watchdog timeouts and check_interval_sec must be > 0")
+        if hb_iv <= 0.0 or hb_del <= 0.0:
+            raise ValueError("watchdog heartbeat intervals must be > 0")
+        return cls(
+            enabled=bool(raw["enabled"]),
+            loop_timeout_sec=loop_timeout,
+            ws_silence_timeout_sec=ws_timeout,
+            check_interval_sec=check_iv,
+            heartbeat_interval_sec=hb_iv,
+            heartbeat_autodelete_sec=hb_del,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class StrategyPassport:
     slot_id: str
     strategy_id: str

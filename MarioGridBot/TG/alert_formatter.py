@@ -11,6 +11,7 @@ from MarioGridBot.CORE.events import (
     GridOpenedEvent,
     OrphanCleanedEvent,
     StatusSnapshot,
+    WatchdogAlertEvent,
 )
 
 
@@ -48,17 +49,66 @@ def format_domain_event_html(event: DomainEvent) -> Optional[str]:
             f"Лимитки отменены, позиция ликвидирована MARKET, стейт сброшен в <code>IDLE</code>."
         )
 
+    if isinstance(event, WatchdogAlertEvent):
+        if event.alert_kind == "LOOP_FROZEN":
+            return (
+                f"🚨 <b>WATCHDOG: GAME LOOP FROZEN</b>\n"
+                f"Игровая лупа не подаёт сердцебиение <code>{event.age_sec:.1f}s</code> "
+                f"(порог <code>{event.threshold_sec:.0f}s</code>)!"
+            )
+        if event.alert_kind == "LOOP_RECOVERED":
+            return (
+                f"✅ <b>WATCHDOG: GAME LOOP RECOVERED</b>\n"
+                f"Игровая лупа возобновила работу (age=<code>{event.age_sec:.1f}s</code>)."
+            )
+        if event.alert_kind == "WS_SILENT":
+            return (
+                f"🚨 <b>WATCHDOG: PRICE WS SILENCE</b>\n"
+                f"Нет тиков котировок Price WS уже <code>{event.age_sec:.1f}s</code> "
+                f"(порог <code>{event.threshold_sec:.0f}s</code>)!"
+            )
+        if event.alert_kind == "WS_RECOVERED":
+            return (
+                f"✅ <b>WATCHDOG: PRICE WS RECOVERED</b>\n"
+                f"Поток котировок Price WS восстановлен (age=<code>{event.age_sec:.1f}s</code>)."
+            )
+
     return None
+
+
+def format_heartbeat_status_line(snap: StatusSnapshot) -> str:
+    """Компактная строка телеметрии для тихого Telegram Heartbeat."""
+    state = "PAUSED" if snap.is_paused else "RUNNING"
+    ws_s = "Ready" if snap.price_ws_ready else "Connecting"
+    uds_s = "ON" if snap.uds_connected else "OFF"
+    grids_s = f"{len(snap.active_grids)}/{snap.max_open_grids}" if snap.slot_id is not None else "0/0"
+    wd_s = (
+        f"ON({snap.watchdog_loop_age_sec:.1f}s/{snap.watchdog_ws_silence_sec:.1f}s)"
+        if (snap.watchdog_enabled and snap.watchdog_loop_age_sec is not None and snap.watchdog_ws_silence_sec is not None)
+        else "OFF"
+    )
+    return (
+        f"State: <b>{state}</b> | WS: <code>{ws_s}</code> | UDS: <code>{uds_s}</code> | "
+        f"WD: <code>{wd_s}</code> | Grids: <b>{grids_s}</b> | Eq: <b>${snap.equity_usd:,.2f}</b>"
+    )
 
 
 def format_status_snapshot_html(snap: StatusSnapshot) -> str:
     """Рендерит иммутабельный StatusSnapshot в HTML-карточку статуса Telegram."""
     run_badge = "⏸️ Paused" if snap.is_paused else "▶️ Running"
     price_ok = "🟢 Ready" if snap.price_ws_ready else "🟡 Connecting"
+    if snap.watchdog_enabled and snap.watchdog_loop_age_sec is not None and snap.watchdog_ws_silence_sec is not None:
+        wd_badge = (
+            f"🟢 ON (loop <code>{snap.watchdog_loop_age_sec:.1f}s</code> | "
+            f"ws <code>{snap.watchdog_ws_silence_sec:.1f}s</code>)"
+        )
+    else:
+        wd_badge = "⚪ OFF"
     lines: List[str] = [
         f"🕸 <b>MarioGrid Control Panel</b> (<code>{snap.mode_badge}</code>)",
         f"Статус торговли: <b>{run_badge}</b>",
         f"Price WS: <b>{price_ok}</b> | SL-лупа: <code>{snap.game_loop_interval_sec:.2f}s</code>",
+        f"🐶 Watchdog: <b>{wd_badge}</b>",
     ]
 
     if snap.slot_id is not None:

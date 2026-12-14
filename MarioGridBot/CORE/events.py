@@ -96,7 +96,16 @@ class OrphanCleanedEvent:
     liquidated_qty: float
 
 
-DomainEvent = Union[GridOpenedEvent, GridClosedEvent, OrphanCleanedEvent]
+@dataclass(frozen=True, slots=True)
+class WatchdogAlertEvent:
+    """Доменное событие сторожевого таймера (зависание лупы / тишина Price WS / восстановление)."""
+
+    alert_kind: str  # 'LOOP_FROZEN' | 'LOOP_RECOVERED' | 'WS_SILENT' | 'WS_RECOVERED'
+    age_sec: float
+    threshold_sec: float
+
+
+DomainEvent = Union[GridOpenedEvent, GridClosedEvent, OrphanCleanedEvent, WatchdogAlertEvent]
 
 
 # -------------------- Read-Only снапшоты для пользовательского интерфейса --------------------
@@ -137,3 +146,6 @@ class StatusSnapshot:
     max_open_grids: int = 0
     active_grids: List[ActiveGridBrief] = field(default_factory=list)
     mode_badge: str = "LIVE HEDGE"
+    watchdog_enabled: bool = False
+    watchdog_loop_age_sec: Optional[float] = None
+    watchdog_ws_silence_sec: Optional[float] = None
