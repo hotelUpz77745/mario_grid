@@ -35,6 +35,8 @@ def format_domain_event_html(event: DomainEvent) -> Optional[str]:
             f"🏁 <b>GRID CLOSED {r.symbol} {r.side}</b> (<code>{r.exit_reason}</code>)\n"
             f"Вход: <code>{r.entry_price:.6g}</code> → Выход: <code>{r.exit_price:.6g}</code> | "
             f"Сработок сетки: <code>{r.grid_fills_count}</code>\n"
+            f"Gross: <code>${r.gross_pnl_usd:+.2f}</code> | Fee: <code>-${abs(r.fees_usd):.2f}</code> | "
+            f"Fund: <code>${r.funding_usd:+.2f}</code>\n"
             f"Net PnL: <b>${r.net_pnl_usd:+.2f}</b> | Equity: <code>${event.equity_after_usd:,.2f}</code>"
             f"{detail_line}"
         )
@@ -84,10 +86,13 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                     else ""
                 )
                 sum_pnl = g.realized_grid_net_usd + g.unrealized_pnl_usd
+                lo_s = f"{g.lower_price:.6g}" if g.lower_price is not None else "—"
+                hi_s = f"{g.upper_price:.6g}" if g.upper_price is not None else "—"
+                sl_s = f"{g.stop_loss_price:.6g}" if g.stop_loss_price is not None else "—"
                 lines.append(
                     f"{emoji} <code>{g.symbol}</code> {g.side}: "
                     f"L<code>{g.cur_grid_index}/{tot}</code> | {lim_str}"
-                    f"[<code>{g.lower_price}..{g.upper_price}</code>] SL=<code>{g.stop_loss_price}</code> | "
+                    f"[<code>{lo_s}..{hi_s}</code>] SL=<code>{sl_s}</code> | "
                     f"fills=<code>{g.grid_fills_count}</code> | "
                     f"Сеткой=<b>${g.realized_grid_net_usd:+.2f}</b> | Float=<b>${g.unrealized_pnl_usd:+.2f}</b> (Σ <b>${sum_pnl:+.2f}</b>)"
                 )

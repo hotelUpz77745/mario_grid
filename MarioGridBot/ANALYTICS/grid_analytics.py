@@ -63,6 +63,7 @@ class GridAnalyticsManager:
             loaded.setdefault("open_realized_grid_gross_usd", 0.0)
             loaded.setdefault("open_accrued_fees_usd", 0.0)
             loaded.setdefault("open_realized_grid_pnl_usd", 0.0)
+            loaded.setdefault("open_grid_fills_total", 0)
             for sym in symbols:
                 loaded["per_coin"].setdefault(sym.upper(), self._empty_coin())
             return loaded
@@ -77,6 +78,7 @@ class GridAnalyticsManager:
             "open_realized_grid_gross_usd": 0.0,
             "open_accrued_fees_usd": 0.0,
             "open_realized_grid_pnl_usd": 0.0,
+            "open_grid_fills_total": 0,
             "unrealized_pnl_usd": 0.0,
             "net_pnl_usd": 0.0,
             "roi_pct": 0.0,
@@ -207,6 +209,7 @@ class GridAnalyticsManager:
         st["open_realized_grid_gross_usd"] = round(open_grid_gross, 4)
         st["open_accrued_fees_usd"] = round(open_grid_fees, 4)
         st["open_realized_grid_pnl_usd"] = round(open_grid_net_sum, 4)
+        st["open_grid_fills_total"] = sum(int(gs.grid_fills_count) for gs in active_states)
         st["unrealized_pnl_usd"] = round(total_unr, 4)
         st["active_grids_detail"] = details
         self._update_equity_extrema(current_equity_usd)

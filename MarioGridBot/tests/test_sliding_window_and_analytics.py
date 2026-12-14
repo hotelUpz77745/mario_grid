@@ -208,23 +208,41 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
                 fsm.on_position_update, fsm.on_order_trade_update,
             )
 
-            # Исполняем L[anchor+1] (UNLOAD) с realized_pnl=+12.0, commission=0.05
+            # Исполняем L[anchor+1] (UNLOAD) двумя частями: PARTIALLY_FILLED (+4.0, fee 0.02) + FILLED (+8.0, fee 0.03)
             sell_lvl = st.levels[anchor + 1]
             assert sell_lvl.order_id is not None
-            ev = ex.simulate_limit_fill_payload(sell_lvl.order_id, realized_pnl=12.0)
+            partial_ev = {
+                "e": "ORDER_TRADE_UPDATE",
+                "E": 1_700_000_005_000,
+                "o": {
+                    "s": "SOLUSDT", "ps": "LONG", "S": "SELL", "i": sell_lvl.order_id,
+                    "c": sell_lvl.client_order_id or "", "X": "PARTIALLY_FILLED", "o": "LIMIT",
+                    "p": str(sell_lvl.price), "ap": str(sell_lvl.price),
+                    "q": str(sell_lvl.order_qty), "z": str(round(sell_lvl.order_qty * 0.4, 4)),
+                    "l": str(round(sell_lvl.order_qty * 0.4, 4)), "rp": "4.0", "n": "0.02", "N": "USDT",
+                },
+            }
+            real_before_partial = st.realized_grid_net_pnl_usd()
+            await uds.dispatch_raw_event(partial_ev)
+            self.assertAlmostEqual(st.realized_grid_net_pnl_usd(), real_before_partial + 3.98, places=6)
+            self.assertEqual(st.grid_fills_count, 0)  # контр-ордер ждёт полного исполнения уровня
+
+            ev = ex.simulate_limit_fill_payload(sell_lvl.order_id, realized_pnl=8.0)
+            ev["o"]["n"] = "0.03"
             ex.prices["SOLUSDT"] = sell_lvl.price
             fsm.on_price_tick("SOLUSDT", sell_lvl.price)
             await uds.dispatch_raw_event(ev)
 
             expected_real_net = st.realized_grid_net_pnl_usd()
             expected_float = st.unrealized_pnl_usd(sell_lvl.price)
-            self.assertGreater(expected_real_net, 10.0)
+            self.assertAlmostEqual(expected_real_net, real_before_partial + 11.95, places=6)
             self.assertAlmostEqual(
                 fsm.get_equity_usd(),
                 1000.0 + expected_real_net + expected_float,
                 places=4,
             )
             self.assertAlmostEqual(analytics.state["open_realized_grid_pnl_usd"], round(expected_real_net, 4), places=4)
+            self.assertEqual(analytics.state["open_grid_fills_total"], 1)
 
             dash_html = format_analytics_dashboard_html(analytics.state)
             grids_html = format_active_grids_html(analytics.state)
@@ -233,6 +251,7 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
                 StatusSnapshot(False, True, 0.1, True, "pnl_slot", passport.strategy_id, "atr_range", "cap_sl_pct", True, "risk_parity_grid", 1, fsm.get_equity_usd(), 10, [brief])
             )
             self.assertIn("Сетка акт.:", dash_html)
+            self.assertIn("акт: <code>1</code>", dash_html)
             self.assertIn("Сеткой:", grids_html)
             self.assertIn("Сеткой=", snap_html)
             self.assertIn(f"lim=<code>{brief.open_limits_count}/{brief.target_limits_count}</code>", snap_html)
@@ -243,6 +262,7 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
             fsm.on_price_tick("SOLUSDT", st.stop_loss_price - 0.1)
             await fsm.check_stop_losses()
             self.assertAlmostEqual(analytics.state["open_realized_grid_pnl_usd"], 0.0, places=6)
+            self.assertEqual(analytics.state["open_grid_fills_total"], 0)
             self.assertAlmostEqual(fsm.get_equity_usd(), fsm.realized_balance_usd, places=6)
 
 

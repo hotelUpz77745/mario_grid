@@ -44,7 +44,7 @@ def generate_equity_curve(
     max_dd_usd = float(st["max_drawdown_usd"])
     cycles_total = int(st["cycles_total"])
     winrate_pct = float(st["winrate_pct"])
-    grid_fills = int(st["grid_fills_total"])
+    grid_fills = int(st["grid_fills_total"]) + int(st.get("open_grid_fills_total", 0))
 
     times, balances = analytics.extract_equity_series()
 

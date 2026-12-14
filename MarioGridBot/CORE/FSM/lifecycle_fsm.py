@@ -116,7 +116,7 @@ class PositionLifecycleFSM:
             self.last_prices[symbol.upper().strip()] = float(price)
 
     def count_active_grids(self) -> int:
-        return sum(1 for pair in self.states.values() for st in pair.values() if st.lifecycle != PositionLifecycleState.IDLE)
+        return sum(1 for p in self.states.values() for st in p.values() if st.lifecycle != PositionLifecycleState.IDLE)
 
     def get_active_states(self) -> List[GridPositionState]:
         return [
@@ -128,25 +128,16 @@ class PositionLifecycleFSM:
 
     def calc_open_realized_net_pnl_usd(self) -> float:
         """Суммарный реализованный нетто-PnL пинг-понга по всем открытым активным сеткам."""
-        return sum(
-            st.realized_grid_net_pnl_usd()
-            for pair in self.states.values()
-            for st in pair.values()
-            if st.lifecycle != PositionLifecycleState.IDLE
-        )
+        return sum(st.realized_grid_net_pnl_usd() for st in self.get_active_states())
 
     def calc_unrealized_pnl_usd(self) -> float:
         return sum(
             st.unrealized_pnl_usd(self.last_prices.get(sym))
-            for sym, pair in self.states.items()
-            for st in pair.values()
+            for sym, p in self.states.items() for st in p.values()
         )
 
     def get_equity_usd(self) -> float:
-        return max(
-            0.0,
-            self.realized_balance_usd + self.calc_open_realized_net_pnl_usd() + self.calc_unrealized_pnl_usd(),
-        )
+        return max(0.0, self.realized_balance_usd + self.calc_open_realized_net_pnl_usd() + self.calc_unrealized_pnl_usd())
 
     def _persist(self, symbol: str) -> None:
         sym = symbol.upper().strip()
@@ -419,6 +410,12 @@ class PositionLifecycleFSM:
                     level.order_id = None
                     level.status = "CANCELED"
                     self._persist(sym)
+                return
+            if event.status == "PARTIALLY_FILLED":
+                state.realized_grid_pnl_usd += event.realized_pnl_usd
+                if event.commission_asset in ("USDT", "BUSD", "USDC", ""):
+                    state.accrued_fees_usd += abs(event.commission_amount)
+                self._persist(sym)
                 return
             if event.status != "FILLED":
                 return

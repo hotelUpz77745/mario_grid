@@ -7,6 +7,15 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 
+def _fmt_num(val: Any) -> str:
+    if val is None:
+        return "—"
+    try:
+        return f"{float(val):.6g}"
+    except (TypeError, ValueError):
+        return str(val)
+
+
 def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
     """Компактное обновляемое табло аналитики (по образцу MarioBot)."""
     start_b = float(state["start_balance_usd"])
@@ -28,6 +37,14 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         else ""
     )
     open_grid_real = float(state.get("open_realized_grid_pnl_usd", 0.0))
+    closed_fills = int(state["grid_fills_total"])
+    open_fills = int(state.get("open_grid_fills_total", 0))
+    total_fills = closed_fills + open_fills
+    fills_str = (
+        f"<b>{total_fills}</b> (закр: <code>{closed_fills}</code> | акт: <code>{open_fills}</code>)"
+        if open_fills > 0
+        else f"<b>{closed_fills}</b>"
+    )
     return (
         f"📊 <b>MarioGrid Analytics</b> (<code>{state['slot_id']}</code>)\n"
         f"Паспорт: <code>{state['strategy_id']}</code>\n"
@@ -38,7 +55,7 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         f"🏆 ATH: <code>${peak_eq:,.2f}</code> (<code>{peak_roi:+.2f}%</code>) | MinEq: <code>${state['min_equity_usd']:,.2f}</code>\n"
         f"MaxDD: <code>{state['max_drawdown_pct']:.2f}%</code> (<code>${state['max_drawdown_usd']:,.2f}</code>)\n"
         f"Циклов: <b>{state['cycles_total']}</b> | WR: <b>{state['winrate_pct']:.1f}%</b> | PF: <b>{state['profit_factor']:.2f}</b>\n"
-        f"Сработок сетки (Ping-Pong): <b>{state['grid_fills_total']}</b>\n"
+        f"Сработок сетки (Ping-Pong): {fills_str}\n"
         f"Комиссии: <code>-${abs(state['total_fees_usd']):,.2f}</code> | Funding: <code>${state['total_funding_usd']:+,.2f}</code>\n"
         f"Активных сеток: <b>{open_l + open_s}</b> (<code>{open_l}L / {open_s}S</code>)"
         f"{ex_line}\n"
@@ -62,8 +79,8 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
             tot_v = float(g.get("total_cycle_pnl_usd", real_net + unr_v))
             lines.append(
                 f"\n{emoji} <b>{g['symbol']} {g['side']}</b> [<code>L{cur_idx}/{tot}</code> | lim: <code>{g['open_limits']}</code>]\n"
-                f"  Цена: <code>{g['cur_price']:.6g}</code> | Avg: <code>{g['avg_entry_price']}</code> | Qty: <code>{g['position_qty']}</code>\n"
-                f"  Диапазон: <code>{g['lower_price']} .. {g['upper_price']}</code> | SL: <code>{g['stop_loss_price']}</code>\n"
+                f"  Цена: <code>{_fmt_num(g['cur_price'])}</code> | Avg: <code>{_fmt_num(g['avg_entry_price'])}</code> | Qty: <code>{_fmt_num(g['position_qty'])}</code>\n"
+                f"  Диапазон: <code>{_fmt_num(g['lower_price'])} .. {_fmt_num(g['upper_price'])}</code> | SL: <code>{_fmt_num(g['stop_loss_price'])}</code>\n"
                 f"  Fills: <code>{g['grid_fills_count']}</code> | Сеткой: <b>${real_net:+.2f}</b> | Float: <b>${unr_v:+.2f}</b> | Σ: <b>${tot_v:+.2f}</b>"
             )
 
