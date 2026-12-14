@@ -85,6 +85,11 @@ class PaperGridBroker:
                 oid = int(order_val.get("orderId", oid_str))
                 self._open_orders[oid] = dict(order_val)
         self._trades: List[Dict[str, Any]] = list(saved["trades"])
+        self._funding_events: List[Dict[str, Any]] = list(saved["funding_events"])
+        self._applied_funding_ts: Dict[str, int] = {
+            str(k): int(v) for k, v in saved["applied_funding_ts"].items()
+        }
+        self._funding_snapshots: Dict[str, Tuple[float, float, int]] = {}
 
     def set_stream_callbacks(
         self,
@@ -97,6 +102,42 @@ class PaperGridBroker:
     def update_price(self, symbol: str, price: float) -> None:
         if price > 0.0:
             self.last_prices[symbol.upper().strip()] = float(price)
+
+    def update_funding_snapshot(
+        self,
+        symbol: str,
+        rate: float,
+        mark_price: float,
+        next_funding_time_ms: int,
+        now_ms: Optional[int] = None,
+    ) -> float:
+        """Фиксирует 8h ставку и начисляет/списывает фандинг при наступлении окна next_funding_time_ms."""
+        sym = symbol.upper().strip()
+        ts_now = int(now_ms if now_ms is not None else time.time() * 1000)
+        mark = float(mark_price) if mark_price > 0.0 else self.last_prices.get(sym, 0.0)
+        prev = self._funding_snapshots.get(sym)
+        total_cf = 0.0
+        # Если с момента прошлого опроса окно nextFundingTime уже перешагнуло (ts_now >= prev_next)
+        if prev is not None:
+            p_rate, p_mark, p_next = prev
+            if p_next > 0 and ts_now >= p_next and (mark > 0.0 or p_mark > 0.0):
+                px_ref = mark if mark > 0.0 else p_mark
+                for side in ("LONG", "SHORT"):
+                    pos = self._positions.get((sym, side))  # type: ignore[arg-type]
+                    key = f"{sym}:{side}"
+                    if not pos or pos["qty"] <= self.qty_zero_epsilon or self._applied_funding_ts.get(key, 0) >= p_next:
+                        continue
+                    notional = float(pos["qty"]) * px_ref
+                    cf = (-notional * p_rate) if side == "LONG" else (notional * p_rate)
+                    self._funding_events.append(
+                        {"symbol": sym, "positionSide": side, "time": int(p_next), "funding": round(cf, 8)}
+                    )
+                    self._applied_funding_ts[key] = int(p_next)
+                    total_cf += cf
+        if total_cf != 0.0:
+            self._persist()
+        self._funding_snapshots[sym] = (float(rate), mark, int(next_funding_time_ms))
+        return total_cf
 
     def _persist(self) -> None:
         pos_dump = {
@@ -111,6 +152,8 @@ class PaperGridBroker:
             positions=pos_dump,
             open_orders=self._open_orders,
             trades=self._trades,
+            funding_events=self._funding_events,
+            applied_funding_ts=self._applied_funding_ts,
         )
 
     def _next_oid(self) -> int:
@@ -527,13 +570,22 @@ class PaperGridBroker:
             gross_pnl += float(t.get("realizedPnl", 0.0) or 0.0)
             fees_usd += abs(float(t.get("commission", 0.0) or 0.0))
 
-        if matched == 0:
+        funding_usd = 0.0
+        for fe in self._funding_events:
+            if str(fe.get("symbol", "")).upper() != sym or str(fe.get("positionSide", "")).upper() != side:
+                continue
+            ts = int(fe.get("time", 0) or 0)
+            if (start_time_ms is not None and ts < start_time_ms) or (end_time_ms is not None and ts > end_time_ms):
+                continue
+            funding_usd += float(fe.get("funding", 0.0) or 0.0)
+
+        if matched == 0 and funding_usd == 0.0:
             return None
-        net_pnl = gross_pnl - fees_usd
+        net_pnl = gross_pnl - fees_usd + funding_usd
         return {
             "gross_pnl_usd": round(gross_pnl, 6),
             "fees_usd": round(fees_usd, 6),
-            "funding_usd": 0.0,
+            "funding_usd": round(funding_usd, 6),
             "net_pnl_usd": round(net_pnl, 6),
         }
 

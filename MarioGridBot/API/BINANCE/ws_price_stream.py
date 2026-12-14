@@ -9,7 +9,7 @@ import json
 import random
 import socket
 import time
-from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import aiohttp
 
@@ -44,6 +44,9 @@ class BinanceHotPriceStream:
         self._stop = asyncio.Event()
         self.ready = asyncio.Event()
         self._tasks: List[asyncio.Task[None]] = []
+        self._bg_tasks: Set[asyncio.Task[None]] = set()
+        self._candle_queue: Optional[asyncio.Queue[Optional[Tuple[str, Candle]]]] = None
+        self._candle_task: Optional[asyncio.Task[None]] = None
         self._session: Optional[aiohttp.ClientSession] = None
         self._last_emit_ms: Dict[str, int] = {}
 
@@ -58,6 +61,17 @@ class BinanceHotPriceStream:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
         self._tasks.clear()
+        if self._candle_task is not None:
+            self._candle_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._candle_task
+            self._candle_task = None
+        for bt in list(self._bg_tasks):
+            bt.cancel()
+        for bt in list(self._bg_tasks):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await bt
+        self._bg_tasks.clear()
         if self._session is not None and not self._session.closed:
             with contextlib.suppress(Exception):
                 await self._session.close()
@@ -171,10 +185,9 @@ class BinanceHotPriceStream:
                         f"Price WS connected ({len(chunk_syms)} symbols, klines={self.kline_intervals})"
                     )
                     if connected_once and on_reconnected is not None:
-                        try:
-                            await on_reconnected()
-                        except Exception as exc:
-                            self.logger.warning(f"Price WS on_reconnected catchup error: {exc}")
+                        t_rec = asyncio.create_task(self._run_reconnect_hook(on_reconnected), name="price_ws_catchup")
+                        self._bg_tasks.add(t_rec)
+                        t_rec.add_done_callback(self._bg_tasks.discard)
                     connected_once = True
 
                     ping_task = asyncio.create_task(self._ping_loop(ws))
@@ -197,7 +210,7 @@ class BinanceHotPriceStream:
                                 if on_closed_candle is not None:
                                     parsed = self.parse_closed_kline(payload)
                                     if parsed is not None:
-                                        await on_closed_candle(parsed[0], parsed[1])
+                                        self._enqueue_closed_candle(parsed, on_closed_candle)
                                 continue
                             tick = self.parse_tick(payload)
                             if tick is None:
@@ -217,6 +230,47 @@ class BinanceHotPriceStream:
                 await asyncio.sleep(backoff + random.uniform(0.0, 0.5))
                 backoff = min(self.cfg.reconnect_max_sec, backoff * 2.0)
 
+    async def _run_reconnect_hook(self, on_reconnected: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await on_reconnected()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.logger.warning(f"Price WS on_reconnected catchup error: {exc}")
+
+    def _enqueue_closed_candle(
+        self,
+        item: Tuple[str, Candle],
+        on_closed_candle: Callable[[str, Candle], Awaitable[None]],
+    ) -> None:
+        """Отправляет закрытую свечу в фоновый воркер, не блокируя приём @trade тиков (SL 0.1s)."""
+        if self._candle_queue is None or self._candle_task is None or self._candle_task.done():
+            self._candle_queue = asyncio.Queue()
+            self._candle_task = asyncio.create_task(
+                self._candle_worker(self._candle_queue, on_closed_candle),
+                name="price_ws_candles",
+            )
+        self._candle_queue.put_nowait(item)
+
+    async def _candle_worker(
+        self,
+        queue: asyncio.Queue[Optional[Tuple[str, Candle]]],
+        on_closed_candle: Callable[[str, Candle], Awaitable[None]],
+    ) -> None:
+        while not self._stop.is_set():
+            item = await queue.get()
+            if item is None:
+                queue.task_done()
+                return
+            try:
+                await on_closed_candle(item[0], item[1])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.logger.warning(f"Closed candle callback error: {exc}")
+            finally:
+                queue.task_done()
+
     async def run(
         self,
         on_tick: Callable[[PriceTick], Awaitable[None]],
@@ -230,6 +284,12 @@ class BinanceHotPriceStream:
         connector = aiohttp.TCPConnector(family=socket.AF_INET, keepalive_timeout=30.0)
         self._session = aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=None))
         try:
+            if on_closed_candle is not None:
+                self._candle_queue = asyncio.Queue()
+                self._candle_task = asyncio.create_task(
+                    self._candle_worker(self._candle_queue, on_closed_candle),
+                    name="price_ws_candles",
+                )
             streams_per_sym = 1 + len(self.kline_intervals)
             syms_per_chunk = max(1, self.cfg.chunk_size // streams_per_sym)
             chunks = [

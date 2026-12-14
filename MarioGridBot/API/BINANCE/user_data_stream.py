@@ -25,13 +25,18 @@ class BinanceListenKeyManager:
         base_url: str,
         keepalive_interval_sec: float,
         session: aiohttp.ClientSession,
+        on_invalid_key: Optional[Callable[[], None]] = None,
+        retry_delay_sec: float = 5.0,
     ):
         self.api_key = api_key
         self.listen_key_url = f"{base_url.rstrip('/')}/fapi/v1/listenKey"
         self.keepalive_interval_sec = float(keepalive_interval_sec)
         self.session = session
+        self.on_invalid_key = on_invalid_key
+        self.retry_delay_sec = max(0.0, float(retry_delay_sec))
         self.listen_key: Optional[str] = None
         self._task: Optional[asyncio.Task[None]] = None
+        self._consecutive_failures: int = 0
         self.logger = UnifiedLogger("BinanceListenKeyMgr")
 
     async def create(self) -> str:
@@ -48,18 +53,47 @@ class BinanceListenKeyManager:
         self.logger.info(f"listenKey created & activated: {self.listen_key[:6]}...")
         return self.listen_key
 
-    async def _keepalive_loop(self) -> None:
+    async def keepalive_once(self) -> Tuple[bool, bool]:
+        """Продлевает listenKey; возвращает (ok, fatal_invalid). При 4xx/-1125 или >=2 сбоях триггерит реконнект."""
         headers = {"X-MBX-APIKEY": self.api_key}
+        try:
+            async with self.session.put(self.listen_key_url, headers=headers) as resp:
+                code_val: Optional[int] = None
+                try:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, dict) and "code" in data:
+                        code_val = int(data["code"])
+                except Exception:
+                    pass
+                if resp.status == 200 and (code_val is None or code_val >= 0):
+                    self._consecutive_failures = 0
+                    return True, False
+                self.logger.warning(f"listenKey keepalive rejected: HTTP {resp.status} code={code_val}")
+                if resp.status in (400, 401, 403, 404) or code_val == -1125:
+                    if self.on_invalid_key is not None:
+                        self.on_invalid_key()
+                    return False, True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.logger.warning(f"listenKey keepalive failed: {exc}")
+
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= 2:
+            self.logger.error("listenKey keepalive failed twice -> forcing UDS reconnect")
+            if self.on_invalid_key is not None:
+                self.on_invalid_key()
+            return False, True
+        return False, False
+
+    async def _keepalive_loop(self) -> None:
+        sleep_sec = self.keepalive_interval_sec
         while True:
-            await asyncio.sleep(self.keepalive_interval_sec)
-            try:
-                async with self.session.put(self.listen_key_url, headers=headers) as resp:
-                    if resp.status != 200:
-                        self.logger.warning(f"listenKey keepalive HTTP {resp.status}")
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self.logger.warning(f"listenKey keepalive failed: {exc}")
+            await asyncio.sleep(sleep_sec)
+            ok, fatal = await self.keepalive_once()
+            if fatal:
+                return
+            sleep_sec = self.keepalive_interval_sec if ok else min(self.keepalive_interval_sec, self.retry_delay_sec)
 
     def start_keepalive(self) -> None:
         if self._task is None or self._task.done():
@@ -205,12 +239,14 @@ class BinanceUserDataStream:
             connector = aiohttp.TCPConnector(family=socket.AF_INET, keepalive_timeout=30.0)
             session = aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=None))
             listen_mgr: Optional[BinanceListenKeyManager] = None
+            reconnect_req = asyncio.Event()
             try:
                 listen_mgr = BinanceListenKeyManager(
                     api_key=self.api_key,
                     base_url=self.rest_base_url,
                     keepalive_interval_sec=self.cfg.keepalive_interval_sec,
                     session=session,
+                    on_invalid_key=reconnect_req.set,
                 )
                 listen_key = await listen_mgr.create()
                 listen_mgr.start_keepalive()
@@ -231,9 +267,9 @@ class BinanceUserDataStream:
                             self.logger.error(f"UserDataStream on_connected REST sync error: {exc}")
                     self.ready = True
 
-                    while not self._stop.is_set() and not ws.closed:
+                    while not self._stop.is_set() and not ws.closed and not reconnect_req.is_set():
                         try:
-                            msg = await ws.receive(timeout=5.0)
+                            msg = await ws.receive(timeout=2.0)
                         except asyncio.TimeoutError:
                             continue
                         if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):

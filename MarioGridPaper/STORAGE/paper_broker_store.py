@@ -36,6 +36,8 @@ class PaperBrokerStore:
             "positions": {},
             "open_orders": {},
             "trades": [],
+            "funding_events": [],
+            "applied_funding_ts": {},
         }
         path = self._slot_file(slot_id)
         raw = read_json_safe(path)
@@ -48,6 +50,10 @@ class PaperBrokerStore:
             "positions": raw.get("positions", {}) if isinstance(raw.get("positions"), dict) else {},
             "open_orders": raw.get("open_orders", {}) if isinstance(raw.get("open_orders"), dict) else {},
             "trades": raw.get("trades", []) if isinstance(raw.get("trades"), list) else [],
+            "funding_events": raw.get("funding_events", []) if isinstance(raw.get("funding_events"), list) else [],
+            "applied_funding_ts": (
+                raw.get("applied_funding_ts", {}) if isinstance(raw.get("applied_funding_ts"), dict) else {}
+            ),
         }
 
     def save(
@@ -58,8 +64,13 @@ class PaperBrokerStore:
         positions: Dict[str, Dict[str, float]],
         open_orders: Dict[int, Dict[str, Any]],
         trades: List[Dict[str, Any]],
+        funding_events: Optional[List[Dict[str, Any]]] = None,
+        applied_funding_ts: Optional[Dict[str, int]] = None,
     ) -> None:
         trimmed_trades = trades[-self.max_trades_retained :] if len(trades) > self.max_trades_retained else trades
+        f_list = list(funding_events) if funding_events is not None else []
+        if len(f_list) > self.max_trades_retained:
+            f_list = f_list[-self.max_trades_retained :]
         payload = {
             "slot_id": slot_id,
             "next_order_id": int(next_order_id),
@@ -67,5 +78,7 @@ class PaperBrokerStore:
             "positions": positions,
             "open_orders": {str(oid): dict(order) for oid, order in open_orders.items()},
             "trades": trimmed_trades,
+            "funding_events": f_list,
+            "applied_funding_ts": dict(applied_funding_ts) if applied_funding_ts is not None else {},
         }
         atomic_write_json(self._slot_file(slot_id), payload)

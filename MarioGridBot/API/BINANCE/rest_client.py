@@ -68,6 +68,10 @@ class BinanceFuturesAsyncClient:
         self._exchange_info_url = f"{base}/fapi/v1/exchangeInfo"
         self._klines_url = f"{base}/fapi/v1/klines"
         self._ticker_price_url = f"{base}/fapi/v1/ticker/price"
+        self._time_url = f"{base}/fapi/v1/time"
+        self._premium_index_url = f"{base}/fapi/v1/premiumIndex"
+        self._dual_side_url = f"{base}/fapi/v1/positionSide/dual"
+        self._time_offset_ms: int = 0
 
         self._session: Optional[aiohttp.ClientSession] = None
         self._session_lock = asyncio.Lock()
@@ -126,7 +130,9 @@ class BinanceFuturesAsyncClient:
                     success=False,
                     error_msg=f"API credentials missing ({self.api_key_name} / {self.api_secret_name})",
                 )
-            safe_params["timestamp"] = int((time.time() - self.cfg.time_slack_sec) * 1000)
+            safe_params["timestamp"] = int((time.time() - self.cfg.time_slack_sec) * 1000) + (
+                self._time_offset_ms if self.cfg.time_sync_enabled else 0
+            )
             safe_params["recvWindow"] = self.cfg.recv_window_ms
             query = urllib.parse.urlencode(safe_params, safe=",")
             sig = self._sign(query)
@@ -232,6 +238,59 @@ class BinanceFuturesAsyncClient:
                 except (ValueError, TypeError):
                     continue
         return out
+
+    def set_time_offset_ms(self, offset_ms: int) -> None:
+        self._time_offset_ms = int(offset_ms)
+
+    async def sync_server_time(self) -> Optional[int]:
+        """Синхронизирует смещение локальных часов относительно Binance /fapi/v1/time при time_sync_enabled=true."""
+        if not self.cfg.time_sync_enabled:
+            self._time_offset_ms = 0
+            return 0
+        t0 = int(time.time() * 1000)
+        res = await self._request("GET", self._time_url, signed=False)
+        t1 = int(time.time() * 1000)
+        if not res.success or not isinstance(res.data, dict) or "serverTime" not in res.data:
+            self.logger.warning(f"sync_server_time failed: {res.error_msg}")
+            return None
+        mid_local = (t0 + t1) // 2
+        self._time_offset_ms = int(res.data["serverTime"]) - mid_local
+        self.logger.info(f"Server time synced | offset={self._time_offset_ms}ms")
+        return self._time_offset_ms
+
+    async def get_premium_index_bulk(self, symbols: Sequence[str]) -> Dict[str, Dict[str, float]]:
+        """Запрашивает публичный /fapi/v1/premiumIndex (markPrice, lastFundingRate, nextFundingTime)."""
+        wanted = {s.upper().strip() for s in symbols if s.strip()}
+        if not wanted:
+            return {}
+        res = await self._request("GET", self._premium_index_url, signed=False)
+        rows = [res.data] if isinstance(res.data, dict) else res.data
+        if not res.success or not isinstance(rows, list):
+            return {}
+        out: Dict[str, Dict[str, float]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol", "")).upper().strip()
+            if sym not in wanted:
+                continue
+            try:
+                out[sym] = {
+                    "mark_price": float(row.get("markPrice", 0.0) or 0.0),
+                    "funding_rate": float(row.get("lastFundingRate", 0.0) or 0.0),
+                    "next_funding_time_ms": float(row.get("nextFundingTime", 0) or 0),
+                }
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    async def fetch_hedge_mode(self) -> Optional[bool]:
+        """Проверяет режим позиций аккаунта (GET /fapi/v1/positionSide/dual): True=HEDGE, False=ONE-WAY."""
+        res = await self._request("GET", self._dual_side_url, signed=True)
+        if not res.success or not isinstance(res.data, dict) or "dualSidePosition" not in res.data:
+            self.logger.warning(f"fetch_hedge_mode check failed: {res.error_msg}")
+            return None
+        return bool(res.data["dualSidePosition"])
 
     # -------------------- Signed Trading (HEDGE Mode) --------------------
 

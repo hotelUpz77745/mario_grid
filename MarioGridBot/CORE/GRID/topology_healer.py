@@ -407,6 +407,8 @@ class GridTopologyHealer:
                 state.symbol, qty, lvl.price, safety_ratio=self.min_notional_safety_ratio
             ):
                 continue
+            if current_price > 0.0 and not self.spec_manager.check_percent_price(state.symbol, lvl.price, current_price):
+                continue
 
             plan.orders_to_place.append(
                 PlannedLimitOrder(

@@ -91,7 +91,15 @@
         "min_notional_safety_pct": 5.0,
         "_desc_min_notional_safety_pct": "Запас поверх биржевого minNotional в процентах от 100 (5.0 = +5% к minNotional при валидации каждого уровня сетки)",
         "qty_zero_epsilon": 1e-8,
-        "_desc_qty_zero_epsilon": "Порог обнуления количества контрактов (<= 1e-8 считается нулевой позицией)"
+        "_desc_qty_zero_epsilon": "Порог обнуления количества контрактов (<= 1e-8 считается нулевой позицией)",
+        "time_sync_enabled": false,
+        "_desc_time_sync_enabled": "false = отключено по умолчанию (опираемся на NTP сервера и time_slack_sec); true = авто-синхронизация смещения времени через GET /fapi/v1/time",
+        "time_sync_interval_sec": 300.0,
+        "_desc_time_sync_interval_sec": "Период пересинхронизации смещения часов Binance в секундах при time_sync_enabled=true",
+        "verify_hedge_mode_on_start": true,
+        "_desc_verify_hedge_mode_on_start": "true = при старте PROD проверять GET /fapi/v1/positionSide/dual и останавливать запуск при One-Way Mode",
+        "funding_poll_interval_sec": 300.0,
+        "_desc_funding_poll_interval_sec": "Период опроса /fapi/v1/premiumIndex в секундах для funding_guard_enabled (300.0 = 5 мин)"
     },
     "order_placement": {
         "batch_chunk_size": 1,

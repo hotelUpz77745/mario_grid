@@ -18,6 +18,8 @@ class SymbolSpec:
     step_size: Decimal
     min_qty: Decimal
     min_notional_usd: float
+    multiplier_up: Optional[float] = None
+    multiplier_down: Optional[float] = None
 
 
 class SpecManager:
@@ -43,6 +45,8 @@ class SpecManager:
                     step_size=raw["step_size"],
                     min_qty=raw["min_qty"],
                     min_notional_usd=float(raw["min_notional_usd"]),
+                    multiplier_up=raw.get("multiplier_up"),
+                    multiplier_down=raw.get("multiplier_down"),
                 )
 
     def is_cache_stale(self) -> bool:
@@ -70,7 +74,8 @@ class SpecManager:
                 continue
             keep_filters = [
                 f for f in row.get("filters", [])
-                if isinstance(f, dict) and f.get("filterType") in ("PRICE_FILTER", "LOT_SIZE", "MIN_NOTIONAL")
+                if isinstance(f, dict)
+                and f.get("filterType") in ("PRICE_FILTER", "LOT_SIZE", "MIN_NOTIONAL", "PERCENT_PRICE")
             ]
             if keep_filters:
                 compact_symbols.append(
@@ -103,12 +108,17 @@ class SpecManager:
                 ls = f_map["LOT_SIZE"]
                 mn = f_map.get("MIN_NOTIONAL", {})
                 min_notional = float(mn["notional"]) if "notional" in mn else 5.0
+                pp = f_map.get("PERCENT_PRICE", {})
+                m_up = float(pp["multiplierUp"]) if "multiplierUp" in pp else None
+                m_dn = float(pp["multiplierDown"]) if "multiplierDown" in pp else None
                 self.upsert_spec(
                     symbol=str(row["symbol"]),
                     tick_size=str(pf["tickSize"]),
                     step_size=str(ls["stepSize"]),
                     min_qty=str(ls["minQty"]),
                     min_notional_usd=min_notional,
+                    multiplier_up=m_up if (m_up is not None and m_up > 0.0) else None,
+                    multiplier_down=m_dn if (m_dn is not None and m_dn > 0.0) else None,
                 )
                 loaded += 1
             return loaded
@@ -121,6 +131,8 @@ class SpecManager:
                     step_size=raw["step_size"],
                     min_qty=raw["min_qty"],
                     min_notional_usd=float(raw["min_notional_usd"]),
+                    multiplier_up=raw.get("multiplier_up"),
+                    multiplier_down=raw.get("multiplier_down"),
                 )
                 loaded += 1
         return loaded
@@ -138,14 +150,20 @@ class SpecManager:
         step_size: str | float,
         min_qty: str | float,
         min_notional_usd: float,
+        multiplier_up: Optional[float] = None,
+        multiplier_down: Optional[float] = None,
     ) -> SymbolSpec:
         sym_u = str(symbol).upper().strip()
+        up_v = float(multiplier_up) if multiplier_up is not None and float(multiplier_up) > 0.0 else None
+        dn_v = float(multiplier_down) if multiplier_down is not None and float(multiplier_down) > 0.0 else None
         spec = SymbolSpec(
             symbol=sym_u,
             tick_size=Decimal(str(tick_size)),
             step_size=Decimal(str(step_size)),
             min_qty=Decimal(str(min_qty)),
             min_notional_usd=float(min_notional_usd),
+            multiplier_up=up_v,
+            multiplier_down=dn_v,
         )
         self._specs[sym_u] = spec
         return spec
@@ -181,3 +199,14 @@ class SpecManager:
         spec = self.get_spec(symbol)
         required = spec.min_notional_usd * (1.0 + max(0.0, float(safety_ratio)))
         return (qty * price) >= required
+
+    def check_percent_price(self, symbol: str, order_price: float, ref_price: float) -> bool:
+        """Проверяет фильтр PERCENT_PRICE Binance Futures (не пропускает экстремально далёкие лимитки)."""
+        if order_price <= 0.0 or ref_price <= 0.0:
+            return True
+        spec = self.get_spec(symbol)
+        if spec.multiplier_up is not None and order_price > (ref_price * spec.multiplier_up):
+            return False
+        if spec.multiplier_down is not None and order_price < (ref_price * spec.multiplier_down):
+            return False
+        return True

@@ -33,9 +33,17 @@ class BinanceFuturesConfig:
     maker_fee_rate: float
     min_notional_safety_ratio: float
     qty_zero_epsilon: float
+    time_sync_enabled: bool
+    time_sync_interval_sec: float
+    verify_hedge_mode_on_start: bool
+    funding_poll_interval_sec: float
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "BinanceFuturesConfig":
+        ts_iv = float(raw["time_sync_interval_sec"])
+        fp_iv = float(raw["funding_poll_interval_sec"])
+        if ts_iv <= 0.0 or fp_iv <= 0.0:
+            raise ValueError("binance_futures intervals must be > 0")
         return cls(
             base_url=str(raw["base_url"]).rstrip("/"),
             ws_base_url=str(raw["ws_base_url"]).rstrip("/"),
@@ -50,6 +58,10 @@ class BinanceFuturesConfig:
             maker_fee_rate=_pct_to_ratio(raw["maker_fee_pct"]),
             min_notional_safety_ratio=_pct_to_ratio(raw["min_notional_safety_pct"]),
             qty_zero_epsilon=float(raw["qty_zero_epsilon"]),
+            time_sync_enabled=bool(raw["time_sync_enabled"]),
+            time_sync_interval_sec=ts_iv,
+            verify_hedge_mode_on_start=bool(raw["verify_hedge_mode_on_start"]),
+            funding_poll_interval_sec=fp_iv,
         )
 
 

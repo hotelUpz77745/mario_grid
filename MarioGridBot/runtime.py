@@ -14,6 +14,13 @@ from MarioGridBot.ANALYTICS.grid_analytics import GridAnalyticsManager
 from MarioGridBot.ANALYTICS.plotter import generate_equity_curve
 from MarioGridBot.API.BINANCE.income_collector import IncomeCollector
 from MarioGridBot.API.BINANCE.rest_client import BinanceFuturesAsyncClient
+from MarioGridBot.API.BINANCE.runtime_sync import (
+    catchup_closed_candles,
+    fetch_klines_range,
+    refresh_funding_rates,
+    run_exchange_preflight,
+    run_periodic_sync_loop,
+)
 from MarioGridBot.API.BINANCE.user_data_stream import BinanceUserDataStream
 from MarioGridBot.API.BINANCE.ws_price_stream import BinanceHotPriceStream
 from MarioGridBot.API.env_loader import load_dotenv_file
@@ -399,30 +406,10 @@ class MarioGridRuntime:
 
     # -------------------- Warmup & Async Event Loops --------------------
 
-    async def _fetch_klines_range(
-        self, symbol: str, interval: str, tf_ms: int, start_ms: int, end_ms: int
-    ) -> List[Candle]:
-        out: List[Candle] = []
-        cursor = int(start_ms)
-        sym = symbol.upper().strip()
-        while cursor < end_ms:
-            rows = await self.public_client.get_klines(sym, interval, start_time_ms=cursor, end_time_ms=end_ms, limit=1500)
-            if not rows:
-                break
-            last_open = cursor
-            for r in rows:
-                open_ms, close_ms = int(r[0]), int(r[6]) + 1
-                if close_ms > end_ms:
-                    continue
-                out.append(Candle(sym, open_ms, close_ms, float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5])))
-                last_open = open_ms
-            nxt = last_open + tf_ms
-            if nxt <= cursor or len(rows) < 1500:
-                break
-            cursor = nxt
-        return out
-
     async def warmup_and_reconcile(self) -> int:
+        alert_fn = self.tg_adapter.send_alert if self.tg_adapter is not None else None
+        await run_exchange_preflight(self.bf_cfg, self.public_client, self.slots, on_critical_alert=alert_fn)
+
         if self.spec_manager.is_cache_stale():
             try:
                 cnt = await self.spec_manager.refresh_from_exchange_async(self.public_client.get_exchange_info)
@@ -441,13 +428,13 @@ class MarioGridRuntime:
             slot.fsm.set_trading_enabled(False)
             if slot.passport.market_sentinel.enabled and slot.passport.market_sentinel.btc_sentiment_enabled:
                 bench_sym = slot.passport.market_sentinel.benchmark_symbol
-                bench_bars = await self._fetch_klines_range(bench_sym, tf, tf_ms, start_ms, closed_end_ms)
+                bench_bars = await fetch_klines_range(self.public_client, bench_sym, tf, tf_ms, start_ms, closed_end_ms)
                 for bc in bench_bars:
                     slot.aggregator.record_closed_candle(bc)
                     slot.market_sentinel.update_benchmark(bc)
                     total_bars += 1
             for sym in slot.passport.symbols:
-                bars = await self._fetch_klines_range(sym, tf, tf_ms, start_ms, closed_end_ms)
+                bars = await fetch_klines_range(self.public_client, sym, tf, tf_ms, start_ms, closed_end_ms)
                 for c in bars:
                     slot.aggregator.record_closed_candle(c)
                     slot.markov_engine.update_and_evaluate(sym, c)
@@ -470,6 +457,7 @@ class MarioGridRuntime:
                 f"[{slot.passport.slot_id}] Warmup+Reconcile done ({total_bars} bars) "
                 f"| stats={rec_stats} | state={'PAUSED' if self.is_paused else 'RUNNING'}"
             )
+        await refresh_funding_rates(self.public_client, self.slots)
         return total_bars
 
     async def on_price_tick(self, tick: PriceTick) -> None:
@@ -503,22 +491,7 @@ class MarioGridRuntime:
 
     async def _catchup_closed_candles_on_reconnect(self) -> None:
         """Догружает пропущенные закрытые свечи через REST при реконнекте Price WS."""
-        now_ms = int(time.time() * 1000)
-        for slot in self.slots:
-            tf = slot.passport.markov.candle_timeframe
-            tf_ms = timeframe_to_ms(tf)
-            closed_end_ms = (now_ms // tf_ms) * tf_ms
-            catchup_syms = list(slot.passport.symbols)
-            ms_cfg = slot.passport.market_sentinel
-            if ms_cfg.enabled and ms_cfg.btc_sentiment_enabled and ms_cfg.benchmark_symbol not in catchup_syms:
-                catchup_syms.insert(0, ms_cfg.benchmark_symbol)
-            for sym in catchup_syms:
-                last_close = slot.aggregator.get_last_close_ts_ms(sym)
-                if last_close is None or last_close >= closed_end_ms:
-                    continue
-                bars = await self._fetch_klines_range(sym, tf, tf_ms, last_close, closed_end_ms)
-                for bar in bars:
-                    await self.on_closed_candle(tf, bar)
+        await catchup_closed_candles(self.public_client, self.slots, self.on_closed_candle)
 
     async def _game_loop(self) -> None:
         last_reconcile = time.monotonic()
@@ -550,6 +523,7 @@ class MarioGridRuntime:
         self.is_running = True
         self._warming_up = True
         tasks: List[asyncio.Task[Any]] = []
+        sync_task: Optional[asyncio.Task[Any]] = None
 
         try:
             if self.tg_receiver is not None and self.tg_receiver.token:
@@ -558,6 +532,10 @@ class MarioGridRuntime:
             self._warming_up = False
             if self.watchdog is not None:
                 await self.watchdog.start()
+            sync_task = asyncio.create_task(
+                run_periodic_sync_loop(lambda: self.is_running, self.bf_cfg, self.public_client, self.slots),
+                name="mg_periodic_sync",
+            )
             for slot in self.slots:
                 slot.fsm.set_trading_enabled(not self.is_paused)
             tasks.extend(
@@ -579,6 +557,10 @@ class MarioGridRuntime:
         finally:
             self._warming_up = False
             self.is_running = False
+            if sync_task is not None and not sync_task.done():
+                sync_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await sync_task
             if self.watchdog is not None:
                 await self.watchdog.stop()
             self.price_stream.stop()
