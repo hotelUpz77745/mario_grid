@@ -251,6 +251,7 @@ class PositionLifecycleFSM:
     async def handle_markov_signal(self, signal: MarkovSignalEvent, recent_candles: Sequence[Candle] = ()) -> bool:
         _ = recent_candles
         if not self.trading_enabled:
+            self.logger.info(f"[{signal.symbol}][{signal.side}] SKIP signal: trading PAUSED")
             return False
         sym = signal.symbol.upper().strip()
         side = signal.side
@@ -274,6 +275,7 @@ class PositionLifecycleFSM:
 
             ref_px = self.last_prices.get(sym, signal.ref_price)
             if ref_px <= 0.0:
+                self.logger.info(f"[{sym}][{side}] SKIP signal: ref_px<=0")
                 return False
 
             # Полный входной контур Mario: confidence * vol * MarketSentinel(BTC) * PortfolioRiskGuard
@@ -297,6 +299,9 @@ class PositionLifecycleFSM:
                 sym, side, ref_px, signal.entry_atr, cur_eq, eff_mult
             )
             if bp is None:
+                self.logger.warning(
+                    f"[{sym}][{side}] SKIP signal: blueprint build returned None (px={ref_px:.6g}, atr={signal.entry_atr})"
+                )
                 return False
             val_res = self.grid_validator.validate(bp)
             if not val_res.ok:

@@ -45,6 +45,7 @@ from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer, build_active_grid_brief
 from MarioGridBot.CORE.MARKOV.market_sentinel import MarketSentinel
 from MarioGridBot.CORE.MARKOV.portfolio_risk_guard import PortfolioRiskGuard
+from MarioGridBot.CORE.MARKOV.replay_helper import build_slot_scan_telemetry, replay_today_signals_for_slots
 from MarioGridBot.CORE.MARKOV.signal_engine import MarkovSignalEngine
 from MarioGridBot.CORE.models import Candle
 from MarioGridBot.CORE.ports import BackupExportPort
@@ -116,10 +117,12 @@ class MarioGridRuntime:
         self.rest_failsafe_sec: float = float(app_sec["rest_failsafe_sec"])
         tg_enabled = bool(app_cfg["telegram"]["enabled"])
         auto_start = bool(app_sec["auto_start"])
+        self.catchup_today_signal_on_start: bool = bool(app_sec["catchup_today_signal_on_start"])
         self.is_paused: bool = (not auto_start) if tg_enabled else False
         self.is_running: bool = False
         self._warming_up: bool = False
         self._alert_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._replay_task: Optional[asyncio.Task[Any]] = None
 
     def _on_domain_event(self, event: DomainEvent) -> None:
         if self.tg_adapter is None or not self.tg_adapter.token:
@@ -142,6 +145,11 @@ class MarioGridRuntime:
         if not self._warming_up:
             for slot in self.slots:
                 slot.fsm.set_trading_enabled(True)
+            if self.catchup_today_signal_on_start:
+                with contextlib.suppress(RuntimeError):
+                    self._replay_task = asyncio.get_running_loop().create_task(
+                        replay_today_signals_for_slots(self.slots, self.is_paused, self.catchup_today_signal_on_start)
+                    )
         if persist_app_cfg:
             self._persist_auto_start(True)
         self.logger.info("Trading state switched -> RUNNING")
@@ -180,6 +188,7 @@ class MarioGridRuntime:
             )
             for gs in slot.fsm.get_active_states()
         ]
+        last_c_ms, scan_sum = build_slot_scan_telemetry(slot)
         return StatusSnapshot(
             is_paused=self.is_paused,
             price_ws_ready=price_ok,
@@ -198,6 +207,8 @@ class MarioGridRuntime:
             watchdog_enabled=wd_on,
             watchdog_loop_age_sec=wd_loop,
             watchdog_ws_silence_sec=wd_ws,
+            last_candle_ts_ms=last_c_ms,
+            last_scan_summary=scan_sum,
         )
 
     def get_primary_analytics_state(self) -> Optional[Dict[str, Any]]:
@@ -437,7 +448,7 @@ class MarioGridRuntime:
                 bars = await fetch_klines_range(self.public_client, sym, tf, tf_ms, start_ms, closed_end_ms)
                 for c in bars:
                     slot.aggregator.record_closed_candle(c)
-                    slot.markov_engine.update_and_evaluate(sym, c)
+                    slot.markov_engine.update_and_evaluate(sym, c, emit_scan_log=False)
                     total_bars += 1
                 if bars:
                     slot.fsm.on_price_tick(sym, bars[-1].close)
@@ -449,6 +460,7 @@ class MarioGridRuntime:
 
             rec_stats = await slot.reconciler.reconcile_all()
             slot.fsm.set_trading_enabled(not self.is_paused)
+            slot.markov_engine.log_warmup_scan_summary(slot.passport.slot_id)
             slot.analytics.update_active_grids(
                 slot.fsm.get_active_states(), slot.fsm.last_prices, slot.fsm.get_equity_usd()
             )
@@ -533,11 +545,14 @@ class MarioGridRuntime:
             if self.watchdog is not None:
                 await self.watchdog.start()
             sync_task = asyncio.create_task(
-                run_periodic_sync_loop(lambda: self.is_running, self.bf_cfg, self.public_client, self.slots),
+                run_periodic_sync_loop(
+                    lambda: self.is_running, self.bf_cfg, self.public_client, self.slots, on_closed_candle=self.on_closed_candle
+                ),
                 name="mg_periodic_sync",
             )
             for slot in self.slots:
                 slot.fsm.set_trading_enabled(not self.is_paused)
+            await replay_today_signals_for_slots(self.slots, self.is_paused, self.catchup_today_signal_on_start)
             tasks.extend(
                 [
                     asyncio.create_task(

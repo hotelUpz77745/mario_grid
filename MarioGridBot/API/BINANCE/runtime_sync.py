@@ -49,9 +49,10 @@ async def catchup_closed_candles(
     public_client: Any,
     slots: Sequence[Any],
     on_closed_candle: Callable[[str, Candle], Awaitable[None]],
-) -> None:
-    """Догружает пропущенные закрытые свечи через REST при реконнекте Price WS."""
+) -> int:
+    """Догружает пропущенные закрытые свечи через REST при реконнекте Price WS или пропуске 4H границы."""
     ref_now = int(time.time() * 1000)
+    caught_up = 0
     for slot in slots:
         tf = slot.passport.markov.candle_timeframe
         tf_ms = timeframe_to_ms(tf)
@@ -64,9 +65,17 @@ async def catchup_closed_candles(
             last_close = slot.aggregator.get_last_close_ts_ms(sym)
             if last_close is None or last_close >= closed_end_ms:
                 continue
-            bars = await fetch_klines_range(public_client, sym, tf, tf_ms, last_close, closed_end_ms)
+            try:
+                bars = await fetch_klines_range(public_client, sym, tf, tf_ms, last_close, closed_end_ms)
+            except Exception as exc:
+                _LOG.warning(f"[{slot.passport.slot_id}] Catchup {sym} {tf} error: {exc}")
+                continue
+            if bars:
+                _LOG.info(f"[{slot.passport.slot_id}] Caught up {len(bars)} closed {tf} bar(s) for {sym}")
             for bar in bars:
                 await on_closed_candle(tf, bar)
+                caught_up += 1
+    return caught_up
 
 
 async def refresh_funding_rates(
@@ -149,15 +158,24 @@ async def run_periodic_sync_loop(
     bf_cfg: BinanceFuturesConfig,
     public_client: Any,
     slots: Sequence[Any],
+    on_closed_candle: Optional[Callable[[str, Candle], Awaitable[None]]] = None,
+    candle_catchup_interval_sec: float = 30.0,
 ) -> None:
-    """Фоновая периодическая синхронизация фандинга (/fapi/v1/premiumIndex) и времени (при time_sync_enabled=true) без торможения SL-лупы."""
+    """
+    Фоновая периодическая синхронизация фандинга (/fapi/v1/premiumIndex), времени (при time_sync_enabled=true)
+    и страховочная REST-догонялка закрытых 4H свечей (если граница свечи пришлась на прогрев или WS пропустил k.x=True).
+    """
     last_funding_m = time.monotonic()
     last_time_m = time.monotonic()
+    last_candle_m = time.monotonic() - max(1.0, float(candle_catchup_interval_sec))
     while is_running_fn():
-        await asyncio.sleep(5.0)
-        if not is_running_fn():
-            break
         now_m = time.monotonic()
+        if on_closed_candle is not None and (now_m - last_candle_m) >= candle_catchup_interval_sec:
+            last_candle_m = now_m
+            try:
+                await catchup_closed_candles(public_client, slots, on_closed_candle)
+            except Exception as exc:
+                _LOG.warning(f"Periodic kline catchup error: {exc}")
         if (now_m - last_funding_m) >= bf_cfg.funding_poll_interval_sec:
             last_funding_m = now_m
             try:
@@ -175,3 +193,6 @@ async def run_periodic_sync_loop(
                             cl.set_time_offset_ms(offset)
             except Exception as exc:
                 _LOG.warning(f"Periodic time sync error: {exc}")
+        if not is_running_fn():
+            break
+        await asyncio.sleep(5.0)

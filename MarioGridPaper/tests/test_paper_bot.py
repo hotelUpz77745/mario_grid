@@ -121,7 +121,8 @@ class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
             assert rt.slots[0].fsm.executor.placement_cfg is not None
             self.assertEqual(rt.slots[0].fsm.executor.placement_cfg.batch_chunk_size, 1)
             self.assertAlmostEqual(rt.slots[0].fsm.executor.placement_cfg.rate_limit_retry_delay_sec, 0.02, places=6)
-            self.assertTrue(rt.is_paused)
+            self.assertEqual(rt.is_paused, not bool(raw_cfg["app"]["auto_start"]))
+            self.assertTrue(rt.catchup_today_signal_on_start)
 
             snap = rt.get_status_snapshot()
             self.assertEqual(snap.mode_badge, "PAPER HEDGE")
@@ -129,11 +130,12 @@ class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
             html = format_status_snapshot_html(snap)
             self.assertIn("PAPER HEDGE", html)
 
+            self.assertTrue(rt.stop_trading(persist_app_cfg=True))
+            self.assertTrue(rt.is_paused)
+            self.assertFalse(rt.slots[0].fsm.trading_enabled)
             self.assertTrue(rt.start_trading(persist_app_cfg=True))
             self.assertFalse(rt.is_paused)
             self.assertTrue(rt.slots[0].fsm.trading_enabled)
-            self.assertTrue(rt.stop_trading(persist_app_cfg=True))
-            self.assertTrue(rt.is_paused)
 
     async def test_full_ping_pong_cycle_on_live_ticks_with_exact_paper_pnl(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -264,6 +266,7 @@ class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp_paper = Path(td)
             raw_cfg = StrictConfigLoader.read_json(PAPER_CFG_PATH)
+            raw_cfg["app"]["auto_start"] = False
             raw_cfg["paths"]["strategies_dir"] = str(STRATEGIES_DIR)
             cfg_copy = tmp_paper / "app_paper.json"
             cfg_copy.write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
@@ -314,6 +317,79 @@ class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
 
                 release_ws.set()
                 await asyncio.wait_for(run_task, timeout=2.0)
+
+    async def test_same_day_signal_replay_guard_and_analytics_dedup(self) -> None:
+        from MarioGridBot.CORE.MARKOV.replay_helper import replay_today_signals_for_slots
+        from MarioGridBot.CORE.models import Candle, CycleRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            fsm, _, broker, analytics = self._build_paper_stack(Path(td), hedge_mode=True, slippage_pct=0.0)
+            now_ms = int(time.time() * 1000)
+            day_start_ms = ((now_ms - 1) // 86_400_000) * 86_400_000
+            sig_ts_ms = day_start_ms + 14_400_000  # 04:00 UTC текущего дня
+
+            class _FakeMark:
+                def __init__(self, sig: MarkovSignalEvent) -> None:
+                    self._sig = sig
+
+                def get_last_daily_signal(self, sym: str) -> Any:
+                    return self._sig if sym == "SOLUSDT" else None
+
+                def format_scan_summary(self) -> str:
+                    return "today: 1 PASS / 0 SKIP"
+
+            class _FakeAgg:
+                def __init__(self, bars: list[Candle]) -> None:
+                    self._bars = bars
+
+                def get_recent_candles(self, sym: str) -> list[Candle]:
+                    return list(self._bars) if sym == "SOLUSDT" else []
+
+                def get_last_close_ts_ms(self, sym: str) -> Any:
+                    return self._bars[-1].close_ts_ms if self._bars else None
+
+            sig_today = MarkovSignalEvent("SOLUSDT", "SHORT", sig_ts_ms, 100.0, "BEAR", -0.85, 0.9, 1.0, 2.0, 0.35)
+            bar_ok = Candle("SOLUSDT", sig_ts_ms, sig_ts_ms + 14_400_000, 100.0, 103.0, 99.0, 101.0, 100.0)
+            slot = dataclasses.make_dataclass(
+                "S",
+                [("passport", Any), ("fsm", Any), ("analytics", Any), ("markov_engine", Any), ("aggregator", Any)],
+            )(fsm.passport, fsm, analytics, _FakeMark(sig_today), _FakeAgg([bar_ok]))
+
+            # 1. Если после 04:00 уже успели пробить 5*ATR SL (100 + 5*2 = 110) -> реплей запрещён
+            slot.aggregator = _FakeAgg(
+                [Candle("SOLUSDT", sig_ts_ms, sig_ts_ms + 14_400_000, 100.0, 111.0, 99.5, 102.0, 100.0)]
+            )
+            self.assertEqual(await replay_today_signals_for_slots([slot], is_paused=False, enabled=True), 0)
+
+            # 2. Если свечи не пробивали SL/TP и цена в норме -> сетка открывается догонялкой
+            slot.aggregator = _FakeAgg([bar_ok])
+            fsm.on_price_tick("SOLUSDT", 100.5)
+            broker.update_price("SOLUSDT", 100.5)
+            self.assertEqual(await replay_today_signals_for_slots([slot], is_paused=False, enabled=True), 1)
+            self.assertEqual(fsm.count_active_grids(), 1)
+
+            # 3. Если цикл сегодня уже закрыт -> повторный реплей в этот же день не открывает дубль
+            fsm.states["SOLUSDT"]["SHORT"].reset_to_default(now_ts_ms=sig_ts_ms + 1000)
+            rec = CycleRecord(
+                cycle_id=f"SOLUSDT_SHORT_{sig_ts_ms + 500}",
+                symbol="SOLUSDT",
+                side="SHORT",
+                opened_ts_ms=sig_ts_ms + 500,
+                closed_ts_ms=sig_ts_ms + 1000,
+                entry_price=100.5,
+                exit_price=99.0,
+                allocated_notional_usd=200.0,
+                grid_mode="atr_range",
+                atr_cap_mode="cap_sl_pct",
+                grid_fills_count=1,
+                gross_pnl_usd=2.0,
+                fees_usd=0.1,
+                funding_usd=0.0,
+                net_pnl_usd=1.9,
+                exit_reason="EDGE_TP",
+            )
+            analytics.record_completed_cycle(rec, 1001.9)
+            self.assertEqual(await replay_today_signals_for_slots([slot], is_paused=False, enabled=True), 0)
 
 
 if __name__ == "__main__":

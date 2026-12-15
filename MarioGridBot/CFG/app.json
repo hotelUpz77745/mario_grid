@@ -5,6 +5,8 @@
         "name": "MarioGridBot",
         "auto_start": false,
         "_desc_auto_start": "true = автостарт открытия новых сеток сразу после прогрева; false = старт в паузе до нажатия Start в Telegram (открытые сетки и SL всегда мониторятся)",
+        "catchup_today_signal_on_start": false,
+        "_desc_catchup_today_signal_on_start": "false = строгий вход по закрытию 4H свечи в проде; true = безопасная догонка сегодняшнего непросроченного сигнала при старте/возобновлении",
         "game_loop_interval_sec": 0.1,
         "_desc_game_loop_interval_sec": "Период главной игровой лупы проверки виртуального SL и тиков эквити в секундах (0.1 = 10 раз/сек)",
         "rest_failsafe_sec": 20.0,
@@ -177,6 +179,18 @@
                     "_desc_max_notional_usd": "Верхний потолок номинала 1 сетки в USDT (1000000.0 = без искусственного $1k потолка, мешающего росту в OOS)",
                     "apply_signal_multipliers": true,
                     "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
+                },
+                "reinvest_risk_parity_grid": {
+                    "risk_per_trade_usd": 15.0,
+                    "_desc_risk_per_trade_usd": "Базовый риск до SL на start_balance_usd (масштабируется по equity/start_balance_usd, если risk_per_trade_equity_pct = null)",
+                    "risk_per_trade_equity_pct": 1.5,
+                    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от текущего equity (1.5 = 1.5% -> $15 на $1,000, $225 на $15,000)",
+                    "min_notional_usd": 60.0,
+                    "_desc_min_notional_usd": "Базовый минимум номинала сетки при start_balance_usd ($60 на $1,000), масштабируется пропорционально equity / start_balance_usd",
+                    "max_notional_usd": 1000.0,
+                    "_desc_max_notional_usd": "Базовый потолок номинала сетки при start_balance_usd ($1,000 на $1,000), масштабируется пропорционально equity / start_balance_usd",
+                    "apply_signal_multipliers": true,
+                    "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
                 }
             },
             "symbols": [
@@ -211,7 +225,7 @@
             "_desc_max_open_grids": "Максимум одновременно активных сеток Tier-2 слота (A/B оптимум 5Y+6M: 10)",
             "sizing": {
                 "mode": "risk_parity_grid",
-                "_desc_mode": "Три унифицированных режима бюджета на 1 сетку: 'fixed' | 'reinvest' | 'risk_parity_grid'",
+                "_desc_mode": "Четыре унифицированных режима бюджета на 1 сетку: 'fixed' | 'reinvest' | 'risk_parity_grid' | 'reinvest_risk_parity_grid'",
                 "fixed": {
                     "notional_usd": 200.0,
                     "_desc_notional_usd": "Фиксированный общий номинальный бюджет одной сетки в USDT",
@@ -233,6 +247,18 @@
                     "_desc_min_notional_usd": "Сниженный нижний порог 60 USDT (исключает перегруз риска на просадках Tier-2 в отличие от 150 USDT)",
                     "max_notional_usd": 1000.0,
                     "_desc_max_notional_usd": "Максимальный потолок номинала одной сетки в USDT",
+                    "apply_signal_multipliers": true,
+                    "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
+                },
+                "reinvest_risk_parity_grid": {
+                    "risk_per_trade_usd": 15.0,
+                    "_desc_risk_per_trade_usd": "Базовый риск до SL на start_balance_usd (масштабируется по equity/start_balance_usd, если risk_per_trade_equity_pct = null)",
+                    "risk_per_trade_equity_pct": 1.2,
+                    "_desc_risk_per_trade_equity_pct": "Автореинвест риска для Tier-2: 1.2% от текущего equity до SL сетки",
+                    "min_notional_usd": 60.0,
+                    "_desc_min_notional_usd": "Базовый минимум при start_balance_usd ($60 на $1,000), масштабируется по equity / start_balance_usd",
+                    "max_notional_usd": 1000.0,
+                    "_desc_max_notional_usd": "Базовый потолок при start_balance_usd ($1,000 на $1,000), масштабируется по equity / start_balance_usd",
                     "apply_signal_multipliers": true,
                     "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
                 }

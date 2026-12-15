@@ -150,3 +150,5 @@ class StatusSnapshot:
     watchdog_enabled: bool = False
     watchdog_loop_age_sec: Optional[float] = None
     watchdog_ws_silence_sec: Optional[float] = None
+    last_candle_ts_ms: Optional[int] = None
+    last_scan_summary: Optional[str] = None

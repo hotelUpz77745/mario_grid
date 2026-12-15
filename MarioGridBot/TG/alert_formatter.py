@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import List, Optional
 
 from MarioGridBot.CORE.events import (
@@ -125,6 +126,14 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
             f"Equity: <b>${snap.equity_usd:,.2f}</b> | "
             f"Активных сеток: <b>{len(snap.active_grids)}/{snap.max_open_grids}</b>"
         )
+        if snap.last_scan_summary is not None or snap.last_candle_ts_ms is not None:
+            bar_s = (
+                datetime.fromtimestamp(snap.last_candle_ts_ms / 1000.0, tz=timezone.utc).strftime("%m-%d %H:%M UTC")
+                if snap.last_candle_ts_ms is not None
+                else "—"
+            )
+            scan_s = snap.last_scan_summary or "ожидает 04:00 UTC"
+            lines.append(f"Скан Маркова: <code>{scan_s}</code> | 4H: <code>{bar_s}</code>")
         if snap.active_grids:
             lines.append("")
             for g in snap.active_grids:

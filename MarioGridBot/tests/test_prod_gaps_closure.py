@@ -291,3 +291,58 @@ class TestProdGapsClosure(unittest.IsolatedAsyncioTestCase):
         async_cl.set_time_offset_ms(1234)
         self.assertEqual(async_cl._time_offset_ms, 1234)
         await async_cl.shutdown()
+
+    async def test_periodic_sync_loop_catches_up_missed_closed_4h_candle(self) -> None:
+        import time
+        from MarioGridBot.API.BINANCE.runtime_sync import run_periodic_sync_loop
+        from MarioGridBot.CORE.candle_aggregator import CandleAggregator
+
+        raw_bf = copy.deepcopy(StrictConfigLoader.read_json(APP_CFG_PATH)["binance_futures"])
+        raw_bf["funding_poll_interval_sec"] = 9999.0
+        bf = BinanceFuturesConfig.from_dict(raw_bf)
+
+        tf_ms = 14_400_000
+        now_ms = int(time.time() * 1000)
+        closed_end_ms = (now_ms // tf_ms) * tf_ms
+        missed_open = closed_end_ms - tf_ms
+
+        agg = CandleAggregator("4h")
+        prev_bar = Candle("SOLUSDT", missed_open - tf_ms, missed_open, 100.0, 101.0, 99.0, 100.5, 10.0)
+        agg.record_closed_candle(prev_bar)
+
+        class _KlineClient(_FakePublicClient):
+            async def get_klines(self, symbol: str, interval: str, start_time_ms: Any = None, end_time_ms: Any = None, limit: int = 1500) -> list:
+                _ = symbol, interval, start_time_ms, end_time_ms, limit
+                return [[missed_open, "100.5", "102.0", "100.0", "101.5", "50.0", closed_end_ms - 1]]
+
+        slot = dataclasses.make_dataclass("S", [("passport", Any), ("aggregator", Any), ("portfolio_risk_guard", Any)])(
+            dataclasses.make_dataclass("P", [("slot_id", str), ("symbols", Tuple[str, ...]), ("markov", Any), ("market_sentinel", Any)])(
+                "s1",
+                ("SOLUSDT",),
+                dataclasses.make_dataclass("M", [("candle_timeframe", str)])("4h"),
+                dataclasses.make_dataclass("MS", [("enabled", bool), ("btc_sentiment_enabled", bool), ("benchmark_symbol", str)])(
+                    False, False, "BTCUSDT"
+                ),
+            ),
+            agg,
+            PortfolioRiskGuard(PortfolioRiskConfig(False, None, None, False, 0.1, 0.5, 0.2, 0.3, False, 0.001, 0.5), 1000.0),
+        )
+
+        received: List[Candle] = []
+        running = True
+
+        async def _on_closed(iv: str, bar: Candle) -> None:
+            nonlocal running
+            _ = iv
+            if agg.record_closed_candle(bar):
+                received.append(bar)
+                running = False
+
+        await asyncio.wait_for(
+            run_periodic_sync_loop(
+                lambda: running, bf, _KlineClient(bf), [slot], on_closed_candle=_on_closed, candle_catchup_interval_sec=0.01
+            ),
+            timeout=2.0,
+        )
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0].close_ts_ms, closed_end_ms)

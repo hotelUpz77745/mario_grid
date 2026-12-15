@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Optional, Tuple
 
+from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.config_loader import MarkovConfig
 from MarioGridBot.CORE.MARKOV.indicators import (
     IncrementalATR,
@@ -60,6 +62,9 @@ class MarkovSignalEngine:
         self._last_eval_day_idx: Dict[str, int] = {}
         self._last_emitted_side: Dict[str, Optional[SideType]] = {}
         self._last_scan: Dict[str, Dict[str, Any]] = {}
+        self._last_daily_signal: Dict[str, MarkovSignalEvent] = {}
+        self._last_scan_ts_ms: Optional[int] = None
+        self.logger = UnifiedLogger("MarkovSignalEngine")
 
     def _ensure_symbol_trackers(self, symbol: str) -> None:
         if symbol not in self._atrs:
@@ -87,8 +92,61 @@ class MarkovSignalEngine:
     def get_last_scan(self, symbol: str) -> Optional[Dict[str, Any]]:
         return self._last_scan.get(symbol.upper().strip())
 
-    def update_and_evaluate(self, symbol: str, candle: Candle) -> Optional[MarkovSignalEvent]:
-        """Обновляет индикаторы на закрытой 4H свече; на границе UTC-суток возвращает сигнал LONG/SHORT или None."""
+    def get_last_daily_signal(self, symbol: str) -> Optional[MarkovSignalEvent]:
+        return self._last_daily_signal.get(symbol.upper().strip())
+
+    def _log_scan_diag(self, sym: str, diag: Dict[str, Any], tag: str = "SIGNAL_SCAN") -> None:
+        er_val = diag.get("er")
+        er_s = f"{float(er_val):.3f}" if er_val is not None else "n/a"
+        atr_val = diag.get("atr")
+        close_px = float(diag.get("close", 0.0) or 0.0)
+        atr_s = (
+            f"{float(atr_val):.6g}({(float(atr_val) / close_px) * 100.0:.2f}%)"
+            if (atr_val is not None and close_px > 0.0)
+            else "n/a"
+        )
+        ret20 = diag.get("ret_20d_pct")
+        ret_s = f"{float(ret20):+.2f}%" if ret20 is not None else "n/a"
+        skip = diag.get("skip_reason")
+        raw_side = diag.get("raw_side")
+        verdict = f"PASS side={raw_side}" if (raw_side and not skip) else f"SKIP({skip or 'NO_SIGNAL'})"
+        self.logger.info(
+            f"[{tag}] {sym} close={close_px:.6g} | reg={diag.get('regime_state')}(ret20={ret_s}) "
+            f"| edge={float(diag.get('net_score_ratio', 0.0)):+.3f} P[s,s]={float(diag.get('persistence_ratio', 0.0)):.3f} "
+            f"ER={er_s} ATR={atr_s} -> {verdict}"
+        )
+
+    def log_warmup_scan_summary(self, slot_id: str) -> None:
+        pass_syms: list[str] = []
+        for sym in self.symbols:
+            diag = self._last_scan.get(sym)
+            if diag is None:
+                continue
+            self._log_scan_diag(sym, diag, tag=f"WARMUP_SCAN][{slot_id}")
+            if diag.get("raw_side") and not diag.get("skip_reason"):
+                pass_syms.append(f"{sym}:{diag['raw_side']}")
+        scan_utc = (
+            datetime.fromtimestamp(self._last_scan_ts_ms / 1000.0, tz=timezone.utc).strftime("%m-%d %H:%M UTC")
+            if self._last_scan_ts_ms is not None
+            else "n/a"
+        )
+        self.logger.info(
+            f"[WARMUP_SCAN][{slot_id}] Latest scan={scan_utc} | PASS={len(pass_syms)}/{len(self.symbols)}"
+            + (f" ({', '.join(pass_syms)})" if pass_syms else "")
+        )
+
+    def format_scan_summary(self) -> Optional[str]:
+        if self._last_scan_ts_ms is None or not self._last_scan:
+            return None
+        pass_cnt = sum(1 for d in self._last_scan.values() if d.get("raw_side") and not d.get("skip_reason"))
+        skip_cnt = len(self._last_scan) - pass_cnt
+        ts_str = datetime.fromtimestamp(self._last_scan_ts_ms / 1000.0, tz=timezone.utc).strftime("%m-%d %H:%M")
+        return f"{ts_str} UTC: {pass_cnt} PASS / {skip_cnt} SKIP"
+
+    def update_and_evaluate(
+        self, symbol: str, candle: Candle, emit_scan_log: bool = True
+    ) -> Optional[MarkovSignalEvent]:
+        """Обновляет индикаторы на закрытой 4H свече; на границе UTC-суток (04:00 UTC) возвращает сигнал LONG/SHORT или None."""
         sym = symbol.upper().strip()
         self._ensure_symbol_trackers(sym)
         self._fixed.update(sym, candle)
@@ -101,6 +159,7 @@ class MarkovSignalEngine:
         if self._last_eval_day_idx.get(sym) == day_idx:
             return None
         self._last_eval_day_idx[sym] = day_idx
+        self._last_daily_signal.pop(sym, None)
 
         est_fixed = self._fixed.evaluate(sym)
         if est_fixed.current_state == "WARMING":
@@ -152,18 +211,28 @@ class MarkovSignalEngine:
             "close": candle.close,
             "raw_side": raw_side,
             "skip_reason": skip_reason,
+            "signal_ts_ms": candle.close_ts_ms,
+            "day_idx": day_idx,
         }
         self._last_scan[sym] = diag
+        if self._last_scan_ts_ms is None or candle.close_ts_ms > self._last_scan_ts_ms:
+            self._last_scan_ts_ms = int(candle.close_ts_ms)
 
         if self.cfg.reentry_mode == "on_flip_only":
             if raw_side is None:
                 self._last_emitted_side[sym] = None
+                if emit_scan_log:
+                    self._log_scan_diag(sym, diag)
                 return None
             if raw_side == self._last_emitted_side.get(sym):
                 diag["skip_reason"] = "ON_FLIP_ONLY_SAME_SIDE"
+                if emit_scan_log:
+                    self._log_scan_diag(sym, diag)
                 return None
             self._last_emitted_side[sym] = raw_side
         elif raw_side is None:
+            if emit_scan_log:
+                self._log_scan_diag(sym, diag)
             return None
 
         conf_mult = 1.0
@@ -178,7 +247,7 @@ class MarkovSignalEngine:
             max_mult=self.cfg.vol_max_multiplier,
         )
 
-        return MarkovSignalEvent(
+        ev = MarkovSignalEvent(
             symbol=sym,
             side=raw_side,
             signal_ts_ms=candle.close_ts_ms,
@@ -192,3 +261,7 @@ class MarkovSignalEngine:
             diagnostics=diag,
             volatility_multiplier=vol_mult,
         )
+        self._last_daily_signal[sym] = ev
+        if emit_scan_log:
+            self._log_scan_diag(sym, diag)
+        return ev
