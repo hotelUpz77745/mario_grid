@@ -183,6 +183,51 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(c_jit.opened_ts_ms, b1.day_start_ms)
             self.assertLessEqual(c_jit.closed_ts_ms, b4.day_end_ms)
 
+    async def test_jit_vs_raw_parity_on_incomplete_final_day(self) -> None:
+        """Регрессия: на неполном последнем дне (без 4H-закрытия в конце) JIT обязан сбросить финальные цены до END_OF_SIM ($0.00 паритет с RAW)."""
+        runner = TickBacktestRunner(BT_DIR)
+        base_passport = runner.build_passports(["atr_grid_5x30_curpx_r3d"])[0]
+        passport = dataclasses.replace(base_passport, symbols=["SOLUSDT"], hedge_mode=True)
+        sim_cfg = SimExecutionConfig(0.0002, 0.0002, 0.0005, fill_on_touch=True, include_funding=False, qty_zero_epsilon=1e-8)
+        specs = self._build_test_specs()
+
+        day1 = _make_synthetic_day_batch("2026-12-14", ("SOLUSDT",), {"SOLUSDT": [100.0] * 240})
+        # Неполный 2-й день: 13 часов тиков без закрытия 4H-бара в 13:00 UTC, последний тик уходит внутрь коридора (99.45)
+        d2_start = date_to_utc_start_ms("2026-12-15")
+        n_part = 130
+        ts2 = np.asarray([d2_start + i * 360_000 for i in range(n_part)], dtype=np.int64)
+        px2 = np.asarray([100.0 - (i / (n_part - 1)) * 0.55 for i in range(n_part)], dtype=np.float64)
+        bars2 = [
+            Candle("SOLUSDT", d2_start + b * FOUR_H_MS, d2_start + (b + 1) * FOUR_H_MS, 100.0, 100.1, 99.6, 99.8, 100.0)
+            for b in range(3)  # закрытия 04:00, 08:00, 12:00 UTC — между 12:00 и 12:54 бар ещё не закрыт!
+        ]
+        day2 = DayTickBatch(
+            "2026-12-15", d2_start, d2_start + 13 * 3_600_000, ("SOLUSDT",),
+            np.zeros(n_part, dtype=np.int32), ts2, px2, {"SOLUSDT": bars2}, n_part,
+        )
+        warm = [
+            Candle("SOLUSDT", day1.day_start_ms - (20 - k) * FOUR_H_MS, day1.day_start_ms - (19 - k) * FOUR_H_MS, 100.0, 102.0, 98.0, 100.0, 500.0)
+            for k in range(20)
+        ]
+        sig_ts = day1.day_start_ms + FOUR_H_MS
+        sigs = {sig_ts: [MarkovSignalEvent("SOLUSDT", "SHORT", sig_ts, 100.0, "BEAR", 0.55, 0.85, 1.0, 2.5, 0.35)]}
+
+        async def _run(raw: bool):
+            sl = runner._build_slot(passport, sim_cfg, specs, 0.05)
+            for wc in warm:
+                sl.markov_engine.update_atr_only("SOLUSDT", wc)
+            lp = np.asarray([100.0], dtype=np.float64)
+            for bt in (day1, day2):
+                await runner.process_day_batch(bt, [sl], lp, [], precompiled_signals=sigs, use_jit=not raw, raw_mode=raw)
+            await runner._close_open_grids_end_of_sim([sl], day2.day_end_ms)
+            return sl
+
+        s_raw = await _run(raw=True)
+        s_jit = await _run(raw=False)
+        self.assertEqual(len(s_jit.metrics.cycles), 1)
+        self.assertAlmostEqual(s_jit.metrics.cycles[0].exit_price, s_raw.metrics.cycles[0].exit_price, places=8)
+        self.assertAlmostEqual(s_jit.fsm.get_equity_usd(), s_raw.fsm.get_equity_usd(), places=8)
+
     def test_precompiler_zero_lookahead_and_exact_markov_parity(self) -> None:
         """Доказывает 0 look-ahead: усечение будущих 15 дней не меняет ни одного сигнала первых 15 дней."""
         runner = TickBacktestRunner(BT_DIR)

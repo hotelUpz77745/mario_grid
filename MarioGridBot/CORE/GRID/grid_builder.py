@@ -152,10 +152,11 @@ def build_atr_price_ladder(
 
 class GridCapitalSizer:
     """
-    Единый сайзер бюджета 1 сетки в USDT (без плеча в расчётах — 3 режима по образцу Mario):
+    Единый сайзер бюджета 1 сетки в USDT (без плеча в расчётах — 4 режима):
     1. fixed: фиксированный номинал в USDT.
     2. reinvest: доля от текущего equity.
     3. risk_parity_grid: точный расчёт бюджета по границе риска до SL при полном доборе закупочной зоны.
+    4. reinvest_risk_parity_grid: то же, но min/max коридор (и фикс-риск фоллбек) масштабируются от equity / start_balance_usd.
     """
 
     def __init__(self, cfg: SizingConfig):
@@ -181,6 +182,14 @@ class GridCapitalSizer:
             mult = conf if self.cfg.reinvest_apply_multipliers else 1.0
             return max(0.0, float(equity_usd) * self.cfg.reinvest_notional_equity_ratio * mult)
 
+        scale = (
+            max(0.0, float(equity_usd) / float(self.cfg.start_balance_usd))
+            if (mode == "reinvest_risk_parity_grid" and self.cfg.start_balance_usd and self.cfg.start_balance_usd > 0.0)
+            else 1.0
+        )
+        eff_min = self.cfg.risk_min_notional_usd * scale
+        eff_max = self.cfg.risk_max_notional_usd * scale
+
         unit_loss = 0.0
         if entry_price > 0.0:
             unit_loss += initial_capital_share * (abs(entry_price - stop_loss_price) / entry_price)
@@ -189,16 +198,16 @@ class GridCapitalSizer:
                 unit_loss += acc_share * (abs(acc_px - stop_loss_price) / acc_px)
 
         if unit_loss <= 1e-9:
-            return self.cfg.risk_min_notional_usd
+            return eff_min
 
         if self.cfg.risk_per_trade_equity_ratio is not None:
             target_risk_usd = max(0.0, float(equity_usd) * self.cfg.risk_per_trade_equity_ratio)
         else:
-            target_risk_usd = self.cfg.risk_per_trade_usd
+            target_risk_usd = self.cfg.risk_per_trade_usd * scale
 
         mult = conf if self.cfg.risk_apply_multipliers else 1.0
         raw_notional = (target_risk_usd / unit_loss) * mult
-        return max(self.cfg.risk_min_notional_usd, min(self.cfg.risk_max_notional_usd, raw_notional))
+        return max(eff_min, min(eff_max, raw_notional))
 
 
 class AtrRangeGridBuilder:

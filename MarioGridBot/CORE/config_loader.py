@@ -144,7 +144,7 @@ class UserDataStreamConfig:
 
 @dataclass(frozen=True, slots=True)
 class SizingConfig:
-    mode: str  # 'fixed' | 'reinvest' | 'risk_parity_grid'
+    mode: str  # 'fixed' | 'reinvest' | 'risk_parity_grid' | 'reinvest_risk_parity_grid'
     fixed_notional_usd: float
     fixed_apply_multipliers: bool
     reinvest_notional_equity_ratio: float
@@ -154,15 +154,23 @@ class SizingConfig:
     risk_min_notional_usd: float
     risk_max_notional_usd: float
     risk_apply_multipliers: bool
+    start_balance_usd: Optional[float] = None
 
     @classmethod
-    def from_dict(cls, raw: Dict[str, Any]) -> "SizingConfig":
+    def from_dict(
+        cls,
+        raw: Dict[str, Any],
+        start_balance_usd: Optional[float] = None,
+    ) -> "SizingConfig":
         mode = str(raw["mode"]).strip().lower()
-        if mode not in ("fixed", "reinvest", "risk_parity_grid"):
+        if mode not in ("fixed", "reinvest", "risk_parity_grid", "reinvest_risk_parity_grid"):
             raise ValueError(f"Unsupported sizing.mode: '{mode}'")
         fx = raw["fixed"]
         rv = raw["reinvest"]
-        rp = raw["risk_parity_grid"]
+        rp = raw["reinvest_risk_parity_grid"] if mode == "reinvest_risk_parity_grid" else raw["risk_parity_grid"]
+        sb = float(start_balance_usd) if start_balance_usd is not None else None
+        if mode == "reinvest_risk_parity_grid" and (sb is None or sb <= 0.0):
+            raise ValueError("reinvest_risk_parity_grid requires positive slot start_balance_usd")
         return cls(
             mode=mode,
             fixed_notional_usd=float(fx["notional_usd"]),
@@ -174,6 +182,7 @@ class SizingConfig:
             risk_min_notional_usd=float(rp["min_notional_usd"]),
             risk_max_notional_usd=float(rp["max_notional_usd"]),
             risk_apply_multipliers=bool(rp["apply_signal_multipliers"]),
+            start_balance_usd=sb,
         )
 
 
@@ -465,7 +474,7 @@ class StrictConfigLoader:
             start_balance_usd=float(slot_cfg["start_balance_usd"]),
             max_open_grids=int(slot_cfg["max_open_grids"]),
             hedge_mode=bool(raw["hedge_mode"]),
-            sizing=SizingConfig.from_dict(slot_cfg["sizing"]),
+            sizing=SizingConfig.from_dict(slot_cfg["sizing"], start_balance_usd=float(slot_cfg["start_balance_usd"])),
             markov=MarkovConfig.from_dict(raw["markov"]),
             market_sentinel=MarketSentinelConfig.from_dict(raw["market_sentinel"]),
             portfolio_risk=PortfolioRiskConfig.from_dict(raw["portfolio_risk"]),

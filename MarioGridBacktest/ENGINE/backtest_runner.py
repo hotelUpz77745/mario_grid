@@ -235,6 +235,18 @@ class TickBacktestRunner:
         slot.refresh_triggers(symbols, sym_idx)
 
     @staticmethod
+    def _flush_last_prices(
+        slots: Sequence[StrategySimSlot], symbols: Sequence[str], last_prices_arr: np.ndarray, ts_ms: int
+    ) -> None:
+        for slot in slots:
+            slot.broker.sim_now_ms = max(slot.broker.sim_now_ms, int(ts_ms))
+            for k, sym in enumerate(symbols):
+                lp = float(last_prices_arr[k])
+                if lp > 0.0:
+                    slot.broker.update_price(sym, lp)
+                    slot.fsm.on_price_tick(sym, lp)
+
+    @staticmethod
     async def _fire_scheduled_events_up_to(
         slots: Sequence[StrategySimSlot],
         symbols: Sequence[str],
@@ -248,14 +260,7 @@ class TickBacktestRunner:
         while sched_ptr < len(sched_events) and sched_events[sched_ptr][0] <= limit_ts_ms:
             ev_ts, ev_kind, payload = sched_events[sched_ptr]
             sched_ptr += 1
-
-            for slot in slots:
-                slot.broker.sim_now_ms = ev_ts
-                for k, sym in enumerate(symbols):
-                    lp = float(last_prices_arr[k])
-                    if lp > 0.0:
-                        slot.broker.update_price(sym, lp)
-                        slot.fsm.on_price_tick(sym, lp)
+            TickBacktestRunner._flush_last_prices(slots, symbols, last_prices_arr, ev_ts)
 
             if ev_kind == "FUNDING":
                 rates_row: np.ndarray = payload
@@ -404,6 +409,8 @@ class TickBacktestRunner:
                 slots, symbols, last_prices_arr, sched_events, sched_ptr, batch.day_end_ms, precompiled_signals, bench_bars_by_close
             )
             _sync_global()
+        if not raw_mode and n_ticks > 0:
+            self._flush_last_prices(slots, symbols, last_prices_arr, int(ts_arr[-1]))
         for sl in slots:
             sl.metrics.record_equity_point(batch.day_end_ms, sl.fsm.get_equity_usd())
         return n_ticks
@@ -548,14 +555,9 @@ class TickBacktestRunner:
                 for s in symbols:
                     collected_test_bars[s].extend(batch.bars_4h[s])
             n_t = await self.process_day_batch(
-                batch=batch,
-                slots=slots,
-                last_prices_arr=last_prices_arr,
+                batch=batch, slots=slots, last_prices_arr=last_prices_arr,
                 day_funding_events=funding_by_day.get(batch.day_start_ms, []),
-                precompiled_signals=precomp_signals,
-                bench_bars_by_close=bench_test_map,
-                use_jit=use_jit,
-                raw_mode=raw_mode,
+                precompiled_signals=precomp_signals, bench_bars_by_close=bench_test_map, use_jit=use_jit, raw_mode=raw_mode,
             )
             total_ticks += n_t
             if idx_d == 1 or idx_d % 30 == 0 or idx_d == len(dates):
@@ -567,13 +569,11 @@ class TickBacktestRunner:
                 )
 
         if ctx is None and all_same_markov and raw_funding is not None:
-            built_ctx = CausalGridPrecompiler.compile_from_bars(
-                fingerprint=fp, symbols=symbols, start_date=s_date, end_date=e_date,
-                test_start_ms=test_start_ms, test_end_ms=test_end_ms, warmup_bars_4h=warmup_bars,
-                test_bars_4h=collected_test_bars, raw_funding=raw_funding, markov_cfg=passports[0].markov,
+            CausalGridPrecompiler.compile_from_bars(
+                fingerprint=fp, symbols=symbols, start_date=s_date, end_date=e_date, test_start_ms=test_start_ms, test_end_ms=test_end_ms,
+                warmup_bars_4h=warmup_bars, test_bars_4h=collected_test_bars, raw_funding=raw_funding, markov_cfg=passports[0].markov,
                 benchmark_symbol=bench_sym, benchmark_bars_4h=bench_all,
-            )
-            built_ctx.save_npz(cache_path)
+            ).save_npz(cache_path)
 
         open_before_close = {sl.passport.strategy_id: sl.fsm.count_active_grids() for sl in slots}
         await self._close_open_grids_end_of_sim(slots, test_end_ms)
@@ -582,16 +582,11 @@ class TickBacktestRunner:
         eq_series: Dict[str, List[Tuple[int, float]]] = {}
         for sl in slots:
             sl.metrics.record_equity_point(test_end_ms, sl.fsm.get_equity_usd())
-            summaries.append(
-                sl.metrics.build_summary(
-                    end_equity_usd=sl.fsm.get_equity_usd(),
-                    realized_balance_usd=sl.fsm.realized_balance_usd,
-                    open_grids_count=open_before_close[sl.passport.strategy_id],
-                    total_ticks_scanned=total_ticks,
-                    event_ticks_processed=sl.event_ticks,
-                    period_days=len(dates),
-                )
-            )
+            summaries.append(sl.metrics.build_summary(
+                end_equity_usd=sl.fsm.get_equity_usd(), realized_balance_usd=sl.fsm.realized_balance_usd,
+                open_grids_count=open_before_close[sl.passport.strategy_id], total_ticks_scanned=total_ticks,
+                event_ticks_processed=sl.event_ticks, period_days=len(dates),
+            ))
             eq_series[sl.passport.strategy_id] = list(sl.metrics.equity_points)
 
         return BacktestRunOutput(

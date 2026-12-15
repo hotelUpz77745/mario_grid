@@ -182,6 +182,31 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
             elif lvl.role == "UNLOAD":
                 self.assertGreater(lvl.price, 102.0)
 
+    def test_reinvest_risk_parity_grid_scales_bounds_with_equity(self) -> None:
+        import copy
+
+        slot_copy = copy.deepcopy(self.slot_cfg)
+        slot_copy["sizing"]["mode"] = "reinvest_risk_parity_grid"
+        p_rrpg = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "rrpg", slot_copy
+        )
+        self.assertEqual(p_rrpg.sizing.mode, "reinvest_risk_parity_grid")
+        sizer = GridCapitalSizer(p_rrpg.sizing)
+
+        # unit_loss = 0.01 (малый SL) -> при $1,000 clamp max $1,000; при $15,000 clamp max $15,000 (вместо $1k!)
+        n_start = sizer.compute_grid_notional_usd(1000.0, 1.0, 100.0, 99.0, 1.0, [])
+        n_15k = sizer.compute_grid_notional_usd(15000.0, 1.0, 100.0, 99.0, 1.0, [])
+        self.assertAlmostEqual(n_start, 1000.0, places=4)
+        self.assertAlmostEqual(n_15k, 15000.0, places=4)
+
+        # При просадке до $500 и широком SL (unit_loss=0.50 -> raw $15) clamp min сжимается с $60 до $30
+        n_dd = sizer.compute_grid_notional_usd(500.0, 1.0, 100.0, 50.0, 1.0, [])
+        self.assertAlmostEqual(n_dd, 30.0, places=4)
+
+        # Строгий отказ без положительного start_balance_usd
+        with self.assertRaises(ValueError):
+            SizingConfig.from_dict(slot_copy["sizing"], start_balance_usd=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
