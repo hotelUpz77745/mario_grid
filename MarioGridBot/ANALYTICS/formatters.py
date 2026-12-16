@@ -22,6 +22,52 @@ def _fmt_usd_signed(val: float, thousands: bool = False) -> str:
     return f"${v:+,.2f}" if thousands else f"${v:+.2f}"
 
 
+def _format_capital_lines(g: Dict[str, Any], compact: bool) -> List[str]:
+    """Форматирует отдельно баланс сторон сетки (Поза vs Добор, факт/план) и заполнение стакана vs очереди по каждой стороне."""
+    pos_cap = float(g.get("pos_capital_usd", 0.0))
+    open_u_cap = float(g.get("open_unload_capital_usd", 0.0))
+    q_u_cap = float(g.get("queued_unload_capital_usd", max(0.0, pos_cap - open_u_cap)))
+    o_unl = int(g.get("open_unload_orders_count", 0))
+    q_unl = int(g.get("queued_unload_orders_count", 0))
+    o_u_pct = float(g.get("open_unload_pct", 0.0))
+    q_u_pct = float(g.get("queued_unload_pct", 100.0 if pos_cap > 0.0 else 0.0))
+
+    open_a_cap = float(g.get("open_acc_capital_usd", 0.0))
+    q_a_cap = float(g.get("queued_acc_capital_usd", 0.0))
+    tot_a_cap = open_a_cap + q_a_cap
+    o_acc = int(g.get("open_acc_orders_count", 0))
+    q_acc = int(g.get("queued_acc_orders_count", 0))
+    o_a_pct = float(g.get("open_acc_pct", (open_a_cap / tot_a_cap * 100.0) if tot_a_cap > 0.0 else 0.0))
+    q_a_pct = float(g.get("queued_acc_pct", (100.0 - o_a_pct) if tot_a_cap > 0.0 else 0.0))
+
+    plan_cap = float(g.get("planned_capital_usd", 0.0))
+    if plan_cap <= 0.0 and pos_cap <= 0.0 and tot_a_cap <= 0.0:
+        return []
+
+    cur_u_pct = float(g.get("cur_unload_pct", 0.0))
+    cur_a_pct = float(g.get("cur_acc_pct", 0.0))
+    plan_u_pct = float(g.get("plan_unload_pct", 0.0))
+    plan_a_pct = float(g.get("plan_acc_pct", 0.0))
+    plan_tag = f" | план <code>{plan_u_pct:.0f}%/{plan_a_pct:.0f}%</code>" if (plan_u_pct + plan_a_pct) > 0.0 else ""
+
+    if compact:
+        bal = (
+            f"  Баланс (План <code>${plan_cap:,.0f}</code>): "
+            f"Поза <code>${pos_cap:,.0f} ({cur_u_pct:.0f}%)</code> / Добор <code>${tot_a_cap:,.0f} ({cur_a_pct:.0f}%)</code>{plan_tag}"
+        )
+        book = (
+            f"  Разгр: <code>{o_unl} ({o_u_pct:.0f}%/${open_u_cap:,.0f})</code> • оч. <code>{q_unl} ({q_u_pct:.0f}%/${q_u_cap:,.0f})</code>"
+            f" | Доб: <code>{o_acc} ({o_a_pct:.0f}%/${open_a_cap:,.0f})</code> • оч. <code>{q_acc} ({q_a_pct:.0f}%/${q_a_cap:,.0f})</code>"
+        )
+        return [bal, book]
+
+    return [
+        f"  Баланс (План <code>${plan_cap:,.0f}</code>): Поза <code>${pos_cap:,.0f} ({cur_u_pct:.0f}%)</code> / Добор <code>${tot_a_cap:,.0f} ({cur_a_pct:.0f}%)</code>{plan_tag}",
+        f"  Разгрузка: стакан <code>{o_unl} орд. (${open_u_cap:,.0f} / {o_u_pct:.0f}%)</code> | очер. <code>{q_unl} (${q_u_cap:,.0f} / {q_u_pct:.0f}%)</code>",
+        f"  Добор: стакан <code>{o_acc} орд. (${open_a_cap:,.0f} / {o_a_pct:.0f}%)</code> | очер. <code>{q_acc} (${q_a_cap:,.0f} / {q_a_pct:.0f}%)</code>",
+    ]
+
+
 def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
     """Компактное обновляемое табло аналитики (по образцу MarioBot)."""
     start_b = float(state["start_balance_usd"])
@@ -78,27 +124,8 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
             avg_u = float(g.get("avg_peel_usd", 0.0))
             avg_p = float(g.get("avg_peel_pct", 0.0))
             peel_avg_s = f" (ср. <b>{_fmt_usd_signed(avg_u)}</b> / <code>{avg_p:+.2f}%</code>)" if peels > 0 else ""
-            pos_cap = float(g.get("pos_capital_usd", 0.0))
-            open_cap = float(g.get("open_acc_capital_usd", 0.0))
-            q_cap = float(g.get("queued_acc_capital_usd", 0.0))
-            plan_cap = float(g.get("planned_capital_usd", 0.0))
-            o_unl = int(g.get("open_unload_orders_count", 0))
-            q_unl = int(g.get("queued_unload_orders_count", 0))
-            unl_tag = f" (разгр. <code>{o_unl} орд./{q_unl} очер.</code>)" if (o_unl + q_unl) > 0 else ""
-            cur_u_pct = float(g.get("cur_unload_pct", 0.0))
-            cur_a_pct = float(g.get("cur_acc_pct", 0.0))
-            plan_u_pct = float(g.get("plan_unload_pct", 0.0))
-            plan_a_pct = float(g.get("plan_acc_pct", 0.0))
-            pct_s = (
-                f"\n  Пропорция (разгр./добор): сейчас <code>{cur_u_pct:.0f}%/{cur_a_pct:.0f}%</code> | план <code>{plan_u_pct:.0f}%/{plan_a_pct:.0f}%</code>"
-                if (cur_u_pct + cur_a_pct) > 0.0
-                else ""
-            )
-            cap_s = (
-                f"\n  Капитал: Поза <code>${pos_cap:,.0f}</code>{unl_tag} | Добор(орд./очер.): <code>${open_cap:,.0f} / ${q_cap:,.0f}</code> | План <code>${plan_cap:,.0f}</code>{pct_s}"
-                if plan_cap > 0.0 or pos_cap > 0.0
-                else ""
-            )
+            cap_lines = _format_capital_lines(g, compact=True)
+            cap_s = ("\n" + "\n".join(cap_lines)) if cap_lines else ""
             pos_lines.append(
                 f"• {emoji} <code>{g['symbol']}</code> {g['side']}: "
                 f"добор <code>{acc}</code> | fills <b>{peels}</b>{peel_avg_s} | "
@@ -144,27 +171,12 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
             avg_u = float(g.get("avg_peel_usd", 0.0))
             avg_p = float(g.get("avg_peel_pct", 0.0))
             peel_s = f" (ср. <b>{_fmt_usd_signed(avg_u)}</b> / <code>+{avg_p:.2f}%</code>)" if peels > 0 else ""
-            pos_cap = float(g.get("pos_capital_usd", 0.0))
-            open_cap = float(g.get("open_acc_capital_usd", 0.0))
-            q_cap = float(g.get("queued_acc_capital_usd", 0.0))
-            plan_cap = float(g.get("planned_capital_usd", 0.0))
-            o_unl = int(g.get("open_unload_orders_count", 0))
-            q_unl = int(g.get("queued_unload_orders_count", 0))
-            unl_tag = f" (разгр. <code>{o_unl} орд./{q_unl} очер.</code>)" if (o_unl + q_unl) > 0 else ""
-            cur_u_pct = float(g.get("cur_unload_pct", 0.0))
-            cur_a_pct = float(g.get("cur_acc_pct", 0.0))
-            plan_u_pct = float(g.get("plan_unload_pct", 0.0))
-            plan_a_pct = float(g.get("plan_acc_pct", 0.0))
-            pct_line = (
-                f"  Пропорция сетки (разгр./добор): сейчас <code>{cur_u_pct:.0f}%/{cur_a_pct:.0f}%</code> | план <code>{plan_u_pct:.0f}%/{plan_a_pct:.0f}%</code>\n"
-                if (cur_u_pct + cur_a_pct) > 0.0
-                else ""
-            )
+            cap_lines = _format_capital_lines(g, compact=False)
+            cap_block = ("\n".join(cap_lines) + "\n") if cap_lines else ""
             lines.append(
                 f"\n{emoji} <b>{g['symbol']} {g['side']}</b> [<code>L{cur_idx}/{tot}</code> | lim: <code>{g['open_limits']}</code>]\n"
                 f"  Цена: <code>{_fmt_num(g['cur_price'])}</code> | Avg: <code>{_fmt_num(g['avg_entry_price'])}</code> | Qty: <code>{_fmt_num(g['position_qty'])}</code>\n"
-                f"  Капитал: Поза <code>${pos_cap:,.0f}</code>{unl_tag} | Добор(орд./очер.): <code>${open_cap:,.0f} / ${q_cap:,.0f}</code> | План: <code>${plan_cap:,.0f}</code>\n"
-                f"{pct_line}"
+                f"{cap_block}"
                 f"  Диапазон: <code>{_fmt_num(g['lower_price'])} .. {_fmt_num(g['upper_price'])}</code> | SL: <code>{_fmt_num(g['stop_loss_price'])}</code>\n"
                 f"  Ping-Pong: добор: <code>{acc}</code> | fills: <b>{peels}</b>{peel_s}\n"
                 f"  Сеткой: <b>{_fmt_usd_signed(real_net)}</b> | Float: <b>{_fmt_usd_signed(unr_v)}</b> | Σ: <b>{_fmt_usd_signed(tot_v)}</b>"

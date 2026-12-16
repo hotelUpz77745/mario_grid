@@ -156,18 +156,24 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                     else ""
                 )
                 unl_s = (
-                    f" (разгр. <code>{g.open_unload_orders_count}/{g.queued_unload_orders_count}</code>)"
+                    f" (ст.{g.open_unload_orders_count}=${g.open_unload_capital_usd:,.0f}/оч.{g.queued_unload_orders_count}=${g.queued_unload_capital_usd:,.0f})"
                     if (g.open_unload_orders_count + g.queued_unload_orders_count) > 0
                     else ""
                 )
+                tot_acc = g.open_acc_capital_usd + g.queued_acc_capital_usd
+                acc_s = (
+                    f" (ст.{g.open_acc_orders_count}=${g.open_acc_capital_usd:,.0f}/оч.{g.queued_acc_orders_count}=${g.queued_acc_capital_usd:,.0f})"
+                    if (g.open_acc_orders_count + g.queued_acc_orders_count) > 0
+                    else ""
+                )
                 pct_s = (
-                    f" | <code>{g.cur_unload_pct:.0f}%/{g.cur_acc_pct:.0f}%</code> (план <code>{g.plan_unload_pct:.0f}%/{g.plan_acc_pct:.0f}%</code>)"
+                    f" | баланс <code>{g.cur_unload_pct:.0f}%/{g.cur_acc_pct:.0f}%</code> (план <code>{g.plan_unload_pct:.0f}%/{g.plan_acc_pct:.0f}%</code>)"
                     if (g.cur_unload_pct + g.cur_acc_pct) > 0.0
                     else ""
                 )
                 cap_s = (
-                    f" | Поза <code>${g.pos_capital_usd:,.0f}</code>{unl_s} / Добор <code>${g.open_acc_capital_usd:,.0f}/${g.queued_acc_capital_usd:,.0f}</code> / План <code>${g.planned_capital_usd:,.0f}</code>{pct_s}"
-                    if g.planned_capital_usd > 0.0 or g.pos_capital_usd > 0.0
+                    f" | Поза <code>${g.pos_capital_usd:,.0f}</code>{unl_s} / Добор <code>${tot_acc:,.0f}</code>{acc_s} / План <code>${g.planned_capital_usd:,.0f}</code>{pct_s}"
+                    if g.planned_capital_usd > 0.0 or g.pos_capital_usd > 0.0 or tot_acc > 0.0
                     else ""
                 )
                 grid_net_s = f"${0.0 if abs(g.realized_grid_net_usd) < 0.005 else g.realized_grid_net_usd:+.2f}"
