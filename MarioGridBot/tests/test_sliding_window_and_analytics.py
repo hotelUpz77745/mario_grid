@@ -356,7 +356,7 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Баланс (План", grids_html)
             self.assertIn("Разгрузка: стакан", grids_html)
             self.assertIn("Добор: стакан", grids_html)
-            self.assertIn("Шаг: ср.", grids_html)
+            self.assertIn("Шаг (у цены/ср.):", grids_html)
             self.assertIn("План/шаг:", grids_html)
 
             # 4) Миграция старого runtime/analytics JSON без полей peels_count/peels_total

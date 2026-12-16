@@ -343,6 +343,7 @@ class GridConfig:
     max_step_ratio: float
     atr_cap_mode: str  # 'cap_sl_pct' | 'auto_widen_step' | 'strict_skip'
     max_sl_span_ratio: float
+    max_tp_span_ratio: Optional[float]
     max_total_intervals: int
     max_active_limit_orders_per_side: Optional[int]
     rebuy_on_unload_fill: bool
@@ -374,6 +375,9 @@ class GridConfig:
         max_iv = int(raw["max_total_intervals"])
         if max_iv < 2:
             raise ValueError("max_total_intervals must be >= 2")
+        max_tp_r = _opt_pct_to_ratio(raw["max_tp_span_pct"])
+        if max_tp_r is not None and max_tp_r <= 0.0:
+            raise ValueError("max_tp_span_pct must be > 0 or null")
         raw_max_side = raw["max_active_limit_orders_per_side"]
         max_per_side = int(raw_max_side) if raw_max_side is not None else None
         if max_per_side is not None and max_per_side < 1:
@@ -390,6 +394,7 @@ class GridConfig:
             max_step_ratio=max_step_r,
             atr_cap_mode=cap_mode,
             max_sl_span_ratio=_pct_to_ratio(raw["max_sl_span_pct"]),
+            max_tp_span_ratio=max_tp_r,
             max_total_intervals=max_iv,
             max_active_limit_orders_per_side=max_per_side,
             rebuy_on_unload_fill=bool(raw["rebuy_on_unload_fill"]),

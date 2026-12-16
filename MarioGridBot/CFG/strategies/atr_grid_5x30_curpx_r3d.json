@@ -1,6 +1,6 @@
 {
     "_file": "MarioGridBot/CFG/strategies/atr_grid_5x30_curpx_r3d.json",
-    "_role": "Чемпион ATR-Range Ping-Pong (5*ATR SL / 30*ATR TP / шаг 1.0–2.0% + Tail Merging / cap_sl<=30% / ребилд 3д от current_price + храповик SL / max_same_side=5)",
+    "_role": "Чемпион ATR-Range Ping-Pong (5*ATR SL / 30*ATR TP с потолком cap_tp<=50% / шаг 1.0–2.0% + Tail Merging / cap_sl<=30% / ребилд 3д от current_price + храповик SL / max_same_side=5)",
     "strategy_id": "atr_grid_5x30_curpx_r3d",
     "hedge_mode": true,
     "_desc_hedge_mode": "true = независимые LONG и SHORT сетки по одной монете при развороте Маркова",
@@ -137,6 +137,8 @@
         "_desc_atr_cap_mode": "Кап SL-диапазона по max_sl_span_pct с пропорциональным сохранением R:R и Tail Merging дальнего хвоста",
         "max_sl_span_pct": 30.0,
         "_desc_max_sl_span_pct": "Потолок зоны SL/закупки в % от 100 (30.0 = макс. 30% SL)",
+        "max_tp_span_pct": 50.0,
+        "_desc_max_tp_span_pct": "Опциональный потолок TP-зоны разгрузки в % от 100 при atr_cap_mode='cap_sl_pct' (50.0 = сжимает экстремальный хвост TP <= 50%, сохраняя шаг 1–2% и 5*ATR SL)",
         "max_total_intervals": 80,
         "_desc_max_total_intervals": "Верхний предел числа интервалов сетки (80 — позволяет честный шаг 1.0–2.0% на всём диапазоне 5x30 ATR)",
         "max_active_limit_orders_per_side": 5,

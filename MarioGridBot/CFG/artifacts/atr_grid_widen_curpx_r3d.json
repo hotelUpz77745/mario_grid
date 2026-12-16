@@ -131,6 +131,7 @@
         "_desc_atr_cap_mode": "Точные 2*ATR/4*ATR границы с автоматическим укрупнением шага под minNotional",
         "max_sl_span_pct": 15.0,
         "_desc_max_sl_span_pct": "Не ограничивает span в режиме auto_widen_step (обязательное поле схемы)",
+        "max_tp_span_pct": null,
         "max_total_intervals": 20,
         "_desc_max_total_intervals": "Макс. число интервалов сетки",
         "rebuy_on_unload_fill": true,

@@ -207,6 +207,29 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
         with self.assertRaises(ValueError):
             SizingConfig.from_dict(slot_copy["sizing"], start_balance_usd=0.0)
 
+    def test_max_tp_span_pct_caps_tp_without_shrinking_sl(self) -> None:
+        from dataclasses import replace
+
+        app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
+        p = StrictConfigLoader.load_strategy_passport(
+            STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "tp_cap", app_cfg["active_strategies"]["markov_grid_main"]
+        )
+        specs = SpecManager(
+            specs_cfg={"ONDOUSDT": {"tick_size": "0.0001", "step_size": "0.1", "min_qty": "0.1", "min_notional_usd": 5.0}}
+        )
+        # На высокой волатильности ONDO 5*ATR = 14%, а 30*ATR = 84%; max_tp_span_pct = 50% (в паспорте) сжимает ТОЛЬКО TP до 50% (SL остаётся 14%)
+        g_raw = replace(p.grid, max_tp_span_ratio=None)
+        gb_raw = GridBuilderFactory.create(g_raw, GridCapitalSizer(p.sizing), specs, 0.05)
+        gb_cap = GridBuilderFactory.create(p.grid, GridCapitalSizer(p.sizing), specs, 0.05)
+        bp_raw = gb_raw.build("ONDOUSDT", "SHORT", 0.1961, 0.00548, 1000.0, 1.75)
+        bp_cap = gb_cap.build("ONDOUSDT", "SHORT", 0.1961, 0.00548, 1000.0, 1.75)
+        self.assertIsNotNone(bp_raw)
+        self.assertIsNotNone(bp_cap)
+        assert bp_raw is not None and bp_cap is not None
+        self.assertAlmostEqual(bp_cap.stop_loss_price, bp_raw.stop_loss_price, places=4)
+        self.assertGreater(bp_cap.lower_price, bp_raw.lower_price)
+        self.assertGreater(len(bp_cap.levels), len(bp_raw.levels))
+
 
 if __name__ == "__main__":
     unittest.main()

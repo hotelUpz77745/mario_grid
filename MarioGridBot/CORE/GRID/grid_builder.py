@@ -63,6 +63,14 @@ def compute_atr_span_ratios(
         sl_ratio = raw_sl
         tp_ratio = raw_tp
 
+    if (
+        grid_cfg.atr_cap_mode == "cap_sl_pct"
+        and grid_cfg.max_tp_span_ratio is not None
+        and grid_cfg.max_tp_span_ratio > 0.0
+        and tp_ratio > grid_cfg.max_tp_span_ratio
+    ):
+        tp_ratio = float(grid_cfg.max_tp_span_ratio)
+
     # Защита от ухода цен в <= 0 для LONG на экстремальной волатильности
     if sl_ratio > 0.85:
         scale = 0.85 / sl_ratio

@@ -131,6 +131,7 @@
         "_desc_atr_cap_mode": "Кап SL-диапазона по max_sl_span_pct с сохранением R:R",
         "max_sl_span_pct": 15.0,
         "_desc_max_sl_span_pct": "Потолок зоны SL = 15% (TP = 30%)",
+        "max_tp_span_pct": null,
         "max_total_intervals": 20,
         "_desc_max_total_intervals": "Макс. число интервалов сетки",
         "rebuy_on_unload_fill": true,

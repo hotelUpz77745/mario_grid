@@ -131,6 +131,7 @@
         "_desc_atr_cap_mode": "Политика высокого ATR: 'cap_sl_pct' (база — кап SL + сохранение R:R) | 'auto_widen_step' | 'strict_skip'",
         "max_sl_span_pct": 15.0,
         "_desc_max_sl_span_pct": "Потолок зоны SL/закупки в % от 100 при atr_cap_mode='cap_sl_pct' (15.0 = макс. 15% SL и 30% TP)",
+        "max_tp_span_pct": null,
         "max_total_intervals": 20,
         "_desc_max_total_intervals": "Верхний предел общего числа интервалов сетки (защита от дробления ниже minNotional)",
         "rebuy_on_unload_fill": true,

@@ -90,6 +90,10 @@ def compute_state_capital_profile(
     step_pct_sum = 0.0
     step_pnl_sum = 0.0
     valid_steps = 0
+    near_pct_sum = 0.0
+    near_pnl_sum = 0.0
+    near_cnt = 0
+    c_idx = state.cur_grid_index if state.cur_grid_index is not None else a_idx
     fee_r = max(0.0, float(maker_fee_rate))
     for i in range(n_intervals):
         p0 = float(state.levels[i].price)
@@ -97,22 +101,28 @@ def compute_state_capital_profile(
         mid = (p0 + p1) * 0.5
         if p0 <= 0.0 or p1 <= p0 or mid <= 0.0:
             continue
-        step_pct_sum += ((p1 - p0) / mid) * 100.0
+        sp = ((p1 - p0) / mid) * 100.0
+        step_pct_sum += sp
         if len(state.interval_qtys) == n_intervals:
             q_i = float(state.interval_qtys[i])
         else:
             lvl0, lvl1 = state.levels[i], state.levels[i + 1]
-            c_idx = state.cur_grid_index if state.cur_grid_index is not None else a_idx
             if c_idx is not None and i < c_idx:
                 q_i = float(lvl0.order_qty if lvl0.order_qty > 0.0 else lvl0.base_qty)
             else:
                 q_i = float(lvl1.order_qty if lvl1.order_qty > 0.0 else lvl1.base_qty)
-        if q_i > 0.0:
-            step_pnl_sum += ((p1 - p0) * q_i) - (fee_r * (p0 + p1) * q_i)
+        spnl = (((p1 - p0) * q_i) - (fee_r * (p0 + p1) * q_i)) if q_i > 0.0 else 0.0
+        step_pnl_sum += spnl
         valid_steps += 1
+        if c_idx is not None and i in (c_idx - 1, c_idx):
+            near_pct_sum += sp
+            near_pnl_sum += spnl
+            near_cnt += 1
 
     avg_step_pct = (step_pct_sum / valid_steps) if valid_steps > 0 else 0.0
     planned_step_pnl_usd = (step_pnl_sum / valid_steps) if valid_steps > 0 else 0.0
+    near_step_pct = (near_pct_sum / near_cnt) if near_cnt > 0 else avg_step_pct
+    near_step_pnl_usd = (near_pnl_sum / near_cnt) if near_cnt > 0 else planned_step_pnl_usd
     return {
         "pos_usd": pos_usd,
         "open_unload_usd": open_unload_usd,
@@ -131,6 +141,8 @@ def compute_state_capital_profile(
         "cur_acc_pct": max(0.0, 100.0 - cur_unl_pct) if (cur_tot > 0.0 or plan_tot > 0.0) else 0.0,
         "plan_unload_pct": plan_unl_pct,
         "plan_acc_pct": max(0.0, 100.0 - plan_unl_pct) if plan_tot > 0.0 else 0.0,
+        "near_step_pct": near_step_pct,
+        "near_step_pnl_usd": near_step_pnl_usd,
         "avg_step_pct": avg_step_pct,
         "planned_step_pnl_usd": planned_step_pnl_usd,
     }

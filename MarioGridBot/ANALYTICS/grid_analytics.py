@@ -289,6 +289,8 @@ class GridAnalyticsManager:
                     "cur_acc_pct": round(float(prof["cur_acc_pct"]), 1),
                     "plan_unload_pct": round(float(prof["plan_unload_pct"]), 1),
                     "plan_acc_pct": round(float(prof["plan_acc_pct"]), 1),
+                    "near_step_pct": round(float(prof["near_step_pct"]), 2),
+                    "near_step_pnl_usd": round(float(prof["near_step_pnl_usd"]), 4),
                     "avg_step_pct": round(float(prof["avg_step_pct"]), 2),
                     "planned_step_pnl_usd": round(float(prof["planned_step_pnl_usd"]), 4),
                     "grid_mode": gs.grid_mode,

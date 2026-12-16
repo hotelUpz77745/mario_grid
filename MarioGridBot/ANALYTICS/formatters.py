@@ -135,9 +135,12 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
             cap_lines = _format_capital_lines(g)
             cap_block = ("\n".join(cap_lines) + "\n") if cap_lines else ""
             avg_step = float(g.get("avg_step_pct", 0.0))
+            near_step = float(g.get("near_step_pct", avg_step))
             plan_step_pnl = float(g.get("planned_step_pnl_usd", 0.0))
+            near_step_pnl = float(g.get("near_step_pnl_usd", plan_step_pnl))
             step_line = (
-                f"  Шаг: ср. <code>{avg_step:.2f}%</code> | План/шаг: <b>${plan_step_pnl:+.2f}</b>\n"
+                f"  Шаг (у цены/ср.): <code>{near_step:.2f}% / {avg_step:.2f}%</code> | "
+                f"План/шаг: <b>${near_step_pnl:+.2f}</b> (ср. <code>${plan_step_pnl:+.2f}</code>)\n"
                 if avg_step > 0.0
                 else ""
             )

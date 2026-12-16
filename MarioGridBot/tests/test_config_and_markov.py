@@ -49,6 +49,7 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
         self.assertEqual(p.grid.max_total_intervals, 80)
         self.assertEqual(p.grid.atr_cap_mode, "cap_sl_pct")
         self.assertAlmostEqual(p.grid.max_sl_span_ratio, 0.30, places=8)
+        self.assertAlmostEqual(p.grid.max_tp_span_ratio or 0.0, 0.50, places=8)
         self.assertEqual(p.grid.rebuild_interval_days, 3)
         self.assertEqual(p.grid.rebuild_anchor_mode, "current_price")
         self.assertEqual(p.grid.max_active_limit_orders_per_side, 5)
