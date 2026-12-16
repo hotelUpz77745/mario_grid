@@ -167,7 +167,7 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                     else ""
                 )
                 pct_s = (
-                    f" | баланс <code>{g.cur_unload_pct:.0f}%/{g.cur_acc_pct:.0f}%</code> (план <code>{g.plan_unload_pct:.0f}%/{g.plan_acc_pct:.0f}%</code>)"
+                    f" | баланс <code>{g.cur_unload_pct:.0f}%/{g.cur_acc_pct:.0f}%</code>"
                     if (g.cur_unload_pct + g.cur_acc_pct) > 0.0
                     else ""
                 )

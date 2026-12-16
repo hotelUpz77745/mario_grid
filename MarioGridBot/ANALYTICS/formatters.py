@@ -46,23 +46,20 @@ def _format_capital_lines(g: Dict[str, Any], compact: bool) -> List[str]:
 
     cur_u_pct = float(g.get("cur_unload_pct", 0.0))
     cur_a_pct = float(g.get("cur_acc_pct", 0.0))
-    plan_u_pct = float(g.get("plan_unload_pct", 0.0))
-    plan_a_pct = float(g.get("plan_acc_pct", 0.0))
-    plan_tag = f" | план <code>{plan_u_pct:.0f}%/{plan_a_pct:.0f}%</code>" if (plan_u_pct + plan_a_pct) > 0.0 else ""
 
     if compact:
         bal = (
             f"  Баланс (План <code>${plan_cap:,.0f}</code>): "
-            f"Поза <code>${pos_cap:,.0f} ({cur_u_pct:.0f}%)</code> / Добор <code>${tot_a_cap:,.0f} ({cur_a_pct:.0f}%)</code>{plan_tag}"
+            f"Поза <code>${pos_cap:,.0f} ({cur_u_pct:.0f}%)</code> / Добор <code>${tot_a_cap:,.0f} ({cur_a_pct:.0f}%)</code>"
         )
         book = (
-            f"  Разгр: <code>{o_unl} ({o_u_pct:.0f}%/${open_u_cap:,.0f})</code> • оч. <code>{q_unl} ({q_u_pct:.0f}%/${q_u_cap:,.0f})</code>"
-            f" | Доб: <code>{o_acc} ({o_a_pct:.0f}%/${open_a_cap:,.0f})</code> • оч. <code>{q_acc} ({q_a_pct:.0f}%/${q_a_cap:,.0f})</code>"
+            f"  Разгр: <code>{o_unl} (${open_u_cap:,.0f}/{o_u_pct:.0f}%)</code> • оч. <code>{q_unl} (${q_u_cap:,.0f}/{q_u_pct:.0f}%)</code>"
+            f" | Доб: <code>{o_acc} (${open_a_cap:,.0f}/{o_a_pct:.0f}%)</code> • оч. <code>{q_acc} (${q_a_cap:,.0f}/{q_a_pct:.0f}%)</code>"
         )
         return [bal, book]
 
     return [
-        f"  Баланс (План <code>${plan_cap:,.0f}</code>): Поза <code>${pos_cap:,.0f} ({cur_u_pct:.0f}%)</code> / Добор <code>${tot_a_cap:,.0f} ({cur_a_pct:.0f}%)</code>{plan_tag}",
+        f"  Баланс (План <code>${plan_cap:,.0f}</code>): Поза <code>${pos_cap:,.0f} ({cur_u_pct:.0f}%)</code> / Добор <code>${tot_a_cap:,.0f} ({cur_a_pct:.0f}%)</code>",
         f"  Разгрузка: стакан <code>{o_unl} орд. (${open_u_cap:,.0f} / {o_u_pct:.0f}%)</code> | очер. <code>{q_unl} (${q_u_cap:,.0f} / {q_u_pct:.0f}%)</code>",
         f"  Добор: стакан <code>{o_acc} орд. (${open_a_cap:,.0f} / {o_a_pct:.0f}%)</code> | очер. <code>{q_acc} (${q_a_cap:,.0f} / {q_a_pct:.0f}%)</code>",
     ]

@@ -339,6 +339,8 @@ class TestGridComprehensiveV2(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Разгр:", dash)
             self.assertIn("Доб:", dash)
             self.assertIn("Баланс (План", cards)
+            self.assertNotIn("| план", cards)
+            self.assertNotIn("| план", dash)
             self.assertIn("Разгрузка: стакан", cards)
             self.assertIn("Добор: стакан", cards)
             self.assertIn("Добор <code>$", snap)
