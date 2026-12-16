@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import json
 import socket
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import aiohttp
 

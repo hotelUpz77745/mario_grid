@@ -13,7 +13,7 @@ from aiogram.types import CallbackQuery, FSInputFile, Message
 from MarioGridBot.ANALYTICS.formatters import format_active_grids_html, format_analytics_dashboard_html
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.ports import RuntimeControlPort
-from MarioGridBot.TG.alert_formatter import format_status_snapshot_html
+from MarioGridBot.TG.alert_formatter import format_status_snapshot_html, split_telegram_html
 from MarioGridBot.TG.keyboards import (
     get_analytics_inline_keyboard,
     get_logs_inline_keyboard,
@@ -106,26 +106,43 @@ class MarioGridTelegramRouter:
         )
         await message.answer(text, reply_markup=get_main_keyboard(), parse_mode="HTML")
 
+    async def _answer_html_chunks(self, target_msg: Message, text: str, reply_markup: Any = None) -> None:
+        chunks = split_telegram_html(text)
+        last_idx = len(chunks) - 1
+        for i, chunk in enumerate(chunks):
+            await target_msg.answer(
+                chunk,
+                reply_markup=(reply_markup if i == last_idx else None),
+                parse_mode="HTML",
+            )
+
     async def on_status(self, message: Message) -> None:
-        await message.answer(self.format_status_text(), reply_markup=get_main_keyboard(), parse_mode="HTML")
+        await self._answer_html_chunks(message, self.format_status_text(), reply_markup=get_main_keyboard())
 
     async def on_analytics(self, message: Message) -> None:
-        await message.answer(
+        await self._answer_html_chunks(
+            message,
             self.format_primary_analytics_text(),
             reply_markup=get_analytics_inline_keyboard(),
-            parse_mode="HTML",
         )
 
     async def cb_analytics_refresh(self, callback: CallbackQuery) -> None:
         await callback.answer("Обновлено")
         if callback.message is None:
             return
+        chunks = split_telegram_html(self.format_primary_analytics_text())
         with contextlib.suppress(Exception):
             await callback.message.edit_text(
-                self.format_primary_analytics_text(),
-                reply_markup=get_analytics_inline_keyboard(),
+                chunks[0],
+                reply_markup=(get_analytics_inline_keyboard() if len(chunks) == 1 else None),
                 parse_mode="HTML",
             )
+            for i, chunk in enumerate(chunks[1:], start=1):
+                await callback.message.answer(
+                    chunk,
+                    reply_markup=(get_analytics_inline_keyboard() if i == len(chunks) - 1 else None),
+                    parse_mode="HTML",
+                )
 
     async def cb_analytics_grids(self, callback: CallbackQuery) -> None:
         await callback.answer()
@@ -135,7 +152,7 @@ class MarioGridTelegramRouter:
         if st is None:
             await callback.message.answer("⚠️ Активные слоты не найдены.")
             return
-        await callback.message.answer(format_active_grids_html(st), parse_mode="HTML")
+        await self._answer_html_chunks(callback.message, format_active_grids_html(st))
 
     async def cb_analytics_chart(self, callback: CallbackQuery) -> None:
         await callback.answer("Строю график эквити...")

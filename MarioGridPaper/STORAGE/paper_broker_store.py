@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.STORAGE.json_io import atomic_write_json, read_json_safe

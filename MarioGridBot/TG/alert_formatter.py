@@ -4,7 +4,64 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import html
+import re
 from typing import List, Optional
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _tg_utf16_len(text: str) -> int:
+    """Точная длина видимого текста в UTF-16 code units (порог Telegram = 4096) после снятия HTML-тегов."""
+    plain = html.unescape(_HTML_TAG_RE.sub("", text))
+    return len(plain.encode("utf-16-le")) // 2
+
+
+def _append_chunk_piece(chunks: List[str], current: str, piece: str, sep: str, max_len: int) -> str:
+    cand = f"{current}{sep}{piece}" if current else piece
+    if _tg_utf16_len(cand) <= max_len:
+        return cand
+    if current:
+        chunks.append(current)
+    if _tg_utf16_len(piece) <= max_len:
+        return piece
+    if sep != "\n":
+        cur_sub = ""
+        for ln in piece.split("\n"):
+            cur_sub = _append_chunk_piece(chunks, cur_sub, ln, "\n", max_len)
+        return cur_sub
+    for i in range(0, len(piece), max(1, max_len // 2)):
+        sub = piece[i : i + max(1, max_len // 2)]
+        if sub:
+            chunks.append(sub)
+    return ""
+
+
+def split_telegram_html(text: str, max_len: int = 3950) -> List[str]:
+    """Безопасно делит длинный HTML по границам карточек/строк без разрыва тегов и превышения лимита 4096."""
+    if not text or _tg_utf16_len(text) <= max_len:
+        return [text]
+    chunks: List[str] = []
+    cur = ""
+    for block in text.split("\n\n"):
+        if _tg_utf16_len(block) <= max_len:
+            cur = _append_chunk_piece(chunks, cur, block, "\n\n", max_len)
+        else:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            lines = block.split("\n")
+            grouped: List[str] = []
+            for ln in lines:
+                if grouped and ln.startswith("  "):
+                    grouped[-1] = f"{grouped[-1]}\n{ln}"
+                else:
+                    grouped.append(ln)
+            for grp in grouped:
+                cur = _append_chunk_piece(chunks, cur, grp, "\n", max_len)
+    if cur:
+        chunks.append(cur)
+    return chunks or [text]
 
 from MarioGridBot.CORE.events import (
     DomainEvent,

@@ -9,7 +9,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, get_type_hints
 from unittest.mock import AsyncMock, patch
 
 os.environ["MARIOGRID_SILENT"] = "1"
@@ -19,15 +19,25 @@ from aiogram.exceptions import TelegramConflictError
 from aiogram.methods import DeleteWebhook, SendMessage
 from aiogram.types import Update
 
+from MarioGridBot.ANALYTICS.formatters import format_active_grids_html
+from MarioGridBot.API.BINANCE.user_data_stream import BinanceListenKeyManager
 from MarioGridBot.CORE.events import StatusSnapshot
 from MarioGridBot.CORE.ports import BackupExportPort
+from MarioGridBot.TG.alert_formatter import _tg_utf16_len, split_telegram_html
+from MarioGridBot.TG.tg_adapter import TelegramAdapter
 from MarioGridBot.TG.tg_receiver import MarioGridTelegramReceiver, ResilientAiohttpSession
 
 
 class _FakeRuntimePort:
-    def __init__(self, is_paused: bool = True, price_ws_ready: bool = False) -> None:
+    def __init__(
+        self,
+        is_paused: bool = True,
+        price_ws_ready: bool = False,
+        analytics_state: Optional[Dict[str, Any]] = None,
+    ) -> None:
         self.is_paused = is_paused
         self.price_ws_ready = price_ws_ready
+        self.analytics_state = analytics_state
         self.start_calls = 0
         self.stop_calls = 0
 
@@ -65,7 +75,7 @@ class _FakeRuntimePort:
         )
 
     def get_primary_analytics_state(self) -> Optional[Dict[str, Any]]:
-        return None
+        return self.analytics_state
 
     def get_primary_ledger_path(self) -> Optional[Path]:
         return None
@@ -201,6 +211,103 @@ class TestMarioGridTelegramRouter(unittest.IsolatedAsyncioTestCase):
 
             self.assertGreaterEqual(stop_calls, 1)
             self.assertGreaterEqual(poll_calls, 2)
+
+    async def test_long_active_grids_html_splits_safely_below_4096_and_typing_hints_resolve(self) -> None:
+        detail = [
+            {
+                "symbol": f"COIN{i}USDT",
+                "side": "SHORT",
+                "cur_price": 10.5,
+                "avg_entry_price": 10.8,
+                "position_qty": 25.0,
+                "lower_price": 5.0,
+                "upper_price": 11.2,
+                "stop_loss_price": 11.5,
+                "cur_grid_index": 23,
+                "total_levels": 28,
+                "open_limits": 9,
+                "grid_fills_count": 4,
+                "peels_count": 3,
+                "accumulate_fills_count": 1,
+                "avg_peel_usd": 1.85,
+                "avg_peel_pct": 1.62,
+                "realized_grid_net_usd": 5.55,
+                "unrealized_pnl_usd": -2.10,
+                "total_cycle_pnl_usd": 3.45,
+                "pos_capital_usd": 247.0,
+                "open_unload_capital_usd": 43.0,
+                "queued_unload_capital_usd": 204.0,
+                "open_unload_orders_count": 5,
+                "queued_unload_orders_count": 18,
+                "open_unload_pct": 17.4,
+                "queued_unload_pct": 82.6,
+                "open_acc_capital_usd": 35.0,
+                "queued_acc_capital_usd": 0.0,
+                "open_acc_orders_count": 4,
+                "queued_acc_orders_count": 0,
+                "open_acc_pct": 100.0,
+                "queued_acc_pct": 0.0,
+                "planned_capital_usd": 286.0,
+                "cur_unload_pct": 87.6,
+                "cur_acc_pct": 12.4,
+            }
+            for i in range(10)
+        ]
+        st = {
+            "slot_id": "markov_grid_main",
+            "active_grids_detail": detail,
+            "per_side": {
+                f"COIN{i}USDT|SHORT": {
+                    "symbol": f"COIN{i}USDT", "side": "SHORT", "cycles": 2, "wins": 1,
+                    "net_pnl_usd": 12.5, "peels": 3, "grid_fills": 4,
+                    "peel_realized_net_usd": 5.5, "peel_move_pct_sum": 4.8, "sl_count": 1,
+                }
+                for i in range(25)
+            },
+        }
+        full_html = format_active_grids_html(st)
+        self.assertGreater(_tg_utf16_len(full_html), 4096)
+        chunks = split_telegram_html(full_html)
+        self.assertGreaterEqual(len(chunks), 2)
+        for ch in chunks:
+            self.assertLessEqual(_tg_utf16_len(ch), 3950)
+            for tag in ("b", "code", "i"):
+                self.assertEqual(ch.count(f"<{tag}>"), ch.count(f"</{tag}>"))
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = _FakeRuntimePort(is_paused=False, price_ws_ready=True, analytics_state=st)
+            rec = MarioGridTelegramReceiver(runtime=rt, token="123456:TEST_TOKEN", allowed_users=[610822492], logs_dir=Path(td))
+            dummy_bot = _DummyBot()
+            cb_update = Update.model_validate(
+                {
+                    "update_id": 99,
+                    "callback_query": {
+                        "id": "cb_99",
+                        "from": {"id": 610822492, "is_bot": False, "first_name": "Op"},
+                        "chat_instance": "99",
+                        "data": "mg_an_grids",
+                        "message": {
+                            "message_id": 50,
+                            "date": 1700000000,
+                            "chat": {"id": 610822492, "type": "private"},
+                            "from": {"id": 999999, "is_bot": True, "first_name": "Bot"},
+                            "text": "analytics",
+                        },
+                    },
+                }
+            )
+            await rec.dp.feed_update(dummy_bot, cb_update)  # type: ignore[arg-type]
+            self.assertEqual(len(dummy_bot.sent_texts), len(chunks))
+
+            posted_chunks: List[str] = []
+            adapter = TelegramAdapter("123456:TEST_TOKEN", [610822492], post_fn=lambda _u, p: (posted_chunks.append(p["text"]) or (200, {"ok": True})))
+            self.assertTrue(await adapter.send_message(610822492, full_html))
+            self.assertEqual(len(posted_chunks), len(chunks))
+
+        from MarioGridPaper.STORAGE.paper_broker_store import PaperBrokerStore
+        self.assertIn("return", get_type_hints(BinanceListenKeyManager.keepalive_once))
+        self.assertIn("funding_events", get_type_hints(PaperBrokerStore.save))
+        self.assertIn("return", get_type_hints(split_telegram_html))
 
 
 if __name__ == "__main__":

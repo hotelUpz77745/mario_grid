@@ -15,7 +15,7 @@ import aiohttp
 
 from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.events import StatusSnapshot
-from MarioGridBot.TG.alert_formatter import format_heartbeat_status_line
+from MarioGridBot.TG.alert_formatter import format_heartbeat_status_line, split_telegram_html
 
 
 def resolve_tg_token_from_env(env_var_name: str = "TG_TOKEN") -> str:
@@ -110,15 +110,17 @@ class TelegramAdapter:
     ) -> bool:
         if not self._can_dispatch():
             return False
-        payload: Dict[str, Any] = {"chat_id": chat_id, "text": text, "parse_mode": parse_mode}
-        if disable_notification:
-            payload["disable_notification"] = True
+        chunks = split_telegram_html(text) if parse_mode.upper() == "HTML" else [text]
         try:
-            status, data = await self._api_post("sendMessage", payload)
-            if status == 200 and data.get("ok", True):
-                return True
-            self.logger.warning(f"[TG] sendMessage HTTP {status}: {str(data.get('description', data))[:200]}")
-            return False
+            for chunk in chunks:
+                payload: Dict[str, Any] = {"chat_id": chat_id, "text": chunk, "parse_mode": parse_mode}
+                if disable_notification:
+                    payload["disable_notification"] = True
+                status, data = await self._api_post("sendMessage", payload)
+                if not (status == 200 and data.get("ok", True)):
+                    self.logger.warning(f"[TG] sendMessage HTTP {status}: {str(data.get('description', data))[:200]}")
+                    return False
+            return True
         except Exception as exc:
             self.logger.warning(f"[TG] sendMessage error: {exc}")
             await self.aclose()
