@@ -233,7 +233,7 @@ class GridAnalyticsManager:
             px = last_prices.get(gs.symbol, gs.avg_entry_price or gs.entry_price or 0.0)
             unr = gs.unrealized_pnl_usd(px)
             grid_net = gs.realized_grid_net_pnl_usd()
-            pos_cap, open_acc_cap, queued_acc_cap = gs.compute_capital_breakdown(px)
+            prof = gs.compute_capital_profile(px)
             open_grid_gross += float(gs.realized_grid_pnl_usd)
             open_grid_fees += float(gs.accrued_fees_usd)
             open_entry_fees += float(gs.entry_fee_usd)
@@ -269,10 +269,16 @@ class GridAnalyticsManager:
                     "realized_grid_net_usd": round(grid_net, 4),
                     "unrealized_pnl_usd": round(unr, 4),
                     "total_cycle_pnl_usd": round(grid_net + unr, 4),
-                    "pos_capital_usd": round(pos_cap, 2),
-                    "open_acc_capital_usd": round(open_acc_cap, 2),
-                    "queued_acc_capital_usd": round(queued_acc_cap, 2),
+                    "pos_capital_usd": round(float(prof["pos_usd"]), 2),
+                    "open_acc_capital_usd": round(float(prof["open_acc_usd"]), 2),
+                    "queued_acc_capital_usd": round(float(prof["queued_acc_usd"]), 2),
                     "planned_capital_usd": round(float(gs.allocated_notional_usd or 0.0), 2),
+                    "open_unload_orders_count": int(prof["open_unload_count"]),
+                    "queued_unload_orders_count": int(prof["queued_unload_count"]),
+                    "cur_unload_pct": round(float(prof["cur_unload_pct"]), 1),
+                    "cur_acc_pct": round(float(prof["cur_acc_pct"]), 1),
+                    "plan_unload_pct": round(float(prof["plan_unload_pct"]), 1),
+                    "plan_acc_pct": round(float(prof["plan_acc_pct"]), 1),
                     "grid_mode": gs.grid_mode,
                     "atr_cap_mode": gs.atr_cap_mode,
                     "rebuilds_count": gs.rebuilds_count,

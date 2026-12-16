@@ -345,12 +345,13 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
             grids_html = format_active_grids_html(analytics.state)
             brief = build_active_grid_brief(st, unload_lvl2.price, 5, True)
             self.assertEqual(brief.peels_count, 2)
-            self.assertIn("Позиции по сторонам (пиллинг / капитал)", dash_html)
-            self.assertIn("пиллинг <b>2</b>", dash_html)
+            self.assertIn("Позиции по сторонам (Ping-Pong / капитал)", dash_html)
+            self.assertIn("fills <b>2</b>", dash_html)
             self.assertIn("ср. чек:", dash_html)
             self.assertIn("Капитал: Поза", dash_html)
-            self.assertIn("Пиллинг (Ping-Pong): <b>2</b>", grids_html)
-            self.assertIn("В сетке(орд./очер.):", grids_html)
+            self.assertIn("Ping-Pong: добор: <code>1</code> | fills: <b>2</b>", grids_html)
+            self.assertIn("Добор(орд./очер.):", grids_html)
+            self.assertIn("Пропорция сетки (разгр./добор):", grids_html)
 
             # 4) Миграция старого runtime/analytics JSON без полей peels_count/peels_total
             legacy_state_dict = st.to_dict()
@@ -360,7 +361,7 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
             legacy_an = dict(analytics.state)
             legacy_an.pop("peels_total")
             legacy_an.pop("open_peels_total")
-            self.assertIn("Пиллинг (Ping-Pong):", format_analytics_dashboard_html(legacy_an))
+            self.assertIn("Ping-Pong:", format_analytics_dashboard_html(legacy_an))
 
 
 if __name__ == "__main__":

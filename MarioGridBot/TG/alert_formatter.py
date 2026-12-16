@@ -33,10 +33,11 @@ def format_domain_event_html(event: DomainEvent) -> Optional[str]:
     if isinstance(event, GridClosedEvent):
         r = event.record
         detail_line = f"\n<i>{r.exit_detail}</i>" if r.exit_detail else ""
+        r_acc = max(0, int(r.grid_fills_count) - int(r.peels_count))
         return (
             f"🏁 <b>GRID CLOSED {r.symbol} {r.side}</b> (<code>{r.exit_reason}</code>)\n"
             f"Вход: <code>{r.entry_price:.6g}</code> → Выход: <code>{r.exit_price:.6g}</code> | "
-            f"Пиллинг: <b>{r.peels_count}</b> (fills: <code>{r.grid_fills_count}</code>)\n"
+            f"Ping-Pong: добор <code>{r_acc}</code> | fills <b>{r.peels_count}</b>\n"
             f"Gross: <code>${r.gross_pnl_usd:+.2f}</code> | Fee: <code>-${abs(r.fees_usd):.2f}</code> | "
             f"Fund: <code>${r.funding_usd:+.2f}</code>\n"
             f"Net PnL: <b>${r.net_pnl_usd:+.2f}</b> | Equity: <code>${event.equity_after_usd:,.2f}</code>"
@@ -148,22 +149,36 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                 lo_s = f"{g.lower_price:.6g}" if g.lower_price is not None else "—"
                 hi_s = f"{g.upper_price:.6g}" if g.upper_price is not None else "—"
                 sl_s = f"{g.stop_loss_price:.6g}" if g.stop_loss_price is not None else "—"
+                acc = max(0, int(g.grid_fills_count) - int(g.peels_count))
                 peel_avg_s = (
-                    f" ср.<code>${g.avg_peel_usd:+.2f}/{g.avg_peel_pct:+.2f}%</code>,"
+                    f" (ср. <code>${0.0 if abs(g.avg_peel_usd) < 0.005 else g.avg_peel_usd:+.2f}/{g.avg_peel_pct:+.2f}%</code>)"
                     if g.peels_count > 0
                     else ""
                 )
+                unl_s = (
+                    f" (разгр. <code>{g.open_unload_orders_count}/{g.queued_unload_orders_count}</code>)"
+                    if (g.open_unload_orders_count + g.queued_unload_orders_count) > 0
+                    else ""
+                )
+                pct_s = (
+                    f" | <code>{g.cur_unload_pct:.0f}%/{g.cur_acc_pct:.0f}%</code> (план <code>{g.plan_unload_pct:.0f}%/{g.plan_acc_pct:.0f}%</code>)"
+                    if (g.cur_unload_pct + g.cur_acc_pct) > 0.0
+                    else ""
+                )
                 cap_s = (
-                    f" | Поза <code>${g.pos_capital_usd:,.0f}</code> / Сетка(орд/оч) <code>${g.open_acc_capital_usd:,.0f}/${g.queued_acc_capital_usd:,.0f}</code> / План <code>${g.planned_capital_usd:,.0f}</code>"
+                    f" | Поза <code>${g.pos_capital_usd:,.0f}</code>{unl_s} / Добор <code>${g.open_acc_capital_usd:,.0f}/${g.queued_acc_capital_usd:,.0f}</code> / План <code>${g.planned_capital_usd:,.0f}</code>{pct_s}"
                     if g.planned_capital_usd > 0.0 or g.pos_capital_usd > 0.0
                     else ""
                 )
+                grid_net_s = f"${0.0 if abs(g.realized_grid_net_usd) < 0.005 else g.realized_grid_net_usd:+.2f}"
+                unr_s = f"${0.0 if abs(g.unrealized_pnl_usd) < 0.005 else g.unrealized_pnl_usd:+.2f}"
+                sum_s = f"${0.0 if abs(sum_pnl) < 0.005 else sum_pnl:+.2f}"
                 lines.append(
                     f"{emoji} <code>{g.symbol}</code> {g.side}: "
                     f"L<code>{g.cur_grid_index}/{tot}</code> | {lim_str}"
                     f"[<code>{lo_s}..{hi_s}</code>] SL=<code>{sl_s}</code> | "
-                    f"пиллинг=<b>{g.peels_count}</b> ({peel_avg_s}fills=<code>{g.grid_fills_count}</code>) | "
-                    f"Сеткой=<b>${g.realized_grid_net_usd:+.2f}</b> | Float=<b>${g.unrealized_pnl_usd:+.2f}</b> (Σ <b>${sum_pnl:+.2f}</b>){cap_s}"
+                    f"добор=<code>{acc}</code> | fills=<b>{g.peels_count}</b>{peel_avg_s} | "
+                    f"Сеткой=<b>{grid_net_s}</b> | Float=<b>{unr_s}</b> (Σ <b>{sum_s}</b>){cap_s}"
                 )
     if snap.is_paused:
         lines.append("")

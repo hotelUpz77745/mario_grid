@@ -130,6 +130,12 @@ class ActiveGridBrief:
     open_acc_capital_usd: float = 0.0
     queued_acc_capital_usd: float = 0.0
     planned_capital_usd: float = 0.0
+    open_unload_orders_count: int = 0
+    queued_unload_orders_count: int = 0
+    cur_unload_pct: float = 0.0
+    cur_acc_pct: float = 0.0
+    plan_unload_pct: float = 0.0
+    plan_acc_pct: float = 0.0
     avg_peel_usd: float = 0.0
     avg_peel_pct: float = 0.0
 

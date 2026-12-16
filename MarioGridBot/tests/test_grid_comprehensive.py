@@ -306,7 +306,15 @@ class TestGridComprehensiveV2(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(st.realized_grid_net_pnl_usd(), 0.0, places=6)
             self.assertLess(fsm.get_equity_usd(), 1000.0)
 
-            # После 1-го пиллинга: ср. чек ($ и %), раздельная подсветка капитала Поза/Орд./Очер./План
+            # После 1-го добора с микрокомиссией -0.002: не должно быть '$-0.00' и fills=0!
+            st.record_level_fill(st.levels[st.cur_grid_index + 1], 0.1, st.levels[st.cur_grid_index + 1].price, is_unload=False, realized_pnl_usd=0.0, fee_amount=0.002)
+            analytics.update_active_grids(fsm.get_active_states(), fsm.last_prices, fsm.get_equity_usd())
+            cards_acc = format_active_grids_html(analytics.state)
+            self.assertNotIn("$-0.00", cards_acc)
+            self.assertIn("Ping-Pong: добор: <code>1</code> | fills: <b>0</b>", cards_acc)
+            self.assertNotIn("пиллинг", cards_acc.lower())
+
+            # После 1-го разгрузочного фила: ср. чек ($ и %), разбивка разгр./добор (%) и капитала
             st.record_level_fill(st.levels[st.cur_grid_index - 1], 0.1, st.levels[st.cur_grid_index - 1].price, is_unload=True, realized_pnl_usd=2.50, fee_amount=0.02)
             analytics.update_active_grids(fsm.get_active_states(), fsm.last_prices, fsm.get_equity_usd())
             d = analytics.state["active_grids_detail"][0]
@@ -314,6 +322,8 @@ class TestGridComprehensiveV2(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(d["avg_peel_pct"], 0.5)
             self.assertGreater(d["pos_capital_usd"], 0.0)
             self.assertGreater(d["open_acc_capital_usd"], 0.0)
+            self.assertGreater(d["cur_unload_pct"], 50.0)
+            self.assertGreater(d["plan_unload_pct"], 50.0)
             dash = format_analytics_dashboard_html(analytics.state)
             cards = format_active_grids_html(analytics.state)
             brief = build_active_grid_brief(st, 99.0, 5, True)
@@ -322,8 +332,11 @@ class TestGridComprehensiveV2(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("ср. чек:", dash)
             self.assertIn("Капитал: Поза", dash)
-            self.assertIn("В сетке(орд./очер.):", cards)
-            self.assertIn("Сетка(орд/оч)", snap)
+            self.assertIn("Пропорция (разгр./добор):", dash)
+            self.assertIn("Добор(орд./очер.):", cards)
+            self.assertIn("Пропорция сетки (разгр./добор):", cards)
+            self.assertIn("Добор <code>$", snap)
+            self.assertIn("(разгр.", cards)
 
             # Быстрая проверка PaperTickRouter on_raw_tick -> non-blocking crossed queue
             slot_stub = type("Slot", (), {"passport": passport, "fsm": fsm, "broker": type("B", (), {"has_crossed_order": lambda s, sy, p: True})()})()

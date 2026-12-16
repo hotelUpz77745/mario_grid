@@ -72,7 +72,7 @@ def build_active_grid_brief(
     """Формирует иммутабельный ActiveGridBrief с накопленным PnL сетки, плавающим PnL и счётчиком окна лимиток."""
     slider = state.cur_grid_index if state.cur_grid_index is not None else (state.anchor_index or 0)
     acc_w, unl_w = select_active_window_indices(state, slider, max_per_side, rebuy_on_unload_fill)
-    pos_cap, open_acc_cap, queued_acc_cap = state.compute_capital_breakdown(current_price)
+    prof = state.compute_capital_profile(current_price)
     return ActiveGridBrief(
         symbol=state.symbol,
         side=state.side,
@@ -87,10 +87,16 @@ def build_active_grid_brief(
         open_limits_count=sum(1 for lvl in state.levels if lvl.status == "OPEN"),
         target_limits_count=len(acc_w) + len(unl_w),
         peels_count=state.peels_count,
-        pos_capital_usd=round(pos_cap, 2),
-        open_acc_capital_usd=round(open_acc_cap, 2),
-        queued_acc_capital_usd=round(queued_acc_cap, 2),
+        pos_capital_usd=round(float(prof["pos_usd"]), 2),
+        open_acc_capital_usd=round(float(prof["open_acc_usd"]), 2),
+        queued_acc_capital_usd=round(float(prof["queued_acc_usd"]), 2),
         planned_capital_usd=round(float(state.allocated_notional_usd or 0.0), 2),
+        open_unload_orders_count=int(prof["open_unload_count"]),
+        queued_unload_orders_count=int(prof["queued_unload_count"]),
+        cur_unload_pct=round(float(prof["cur_unload_pct"]), 1),
+        cur_acc_pct=round(float(prof["cur_acc_pct"]), 1),
+        plan_unload_pct=round(float(prof["plan_unload_pct"]), 1),
+        plan_acc_pct=round(float(prof["plan_acc_pct"]), 1),
         avg_peel_usd=round(state.avg_peel_usd(), 4),
         avg_peel_pct=round(state.avg_peel_pct(), 3),
     )
