@@ -22,8 +22,8 @@ def _fmt_usd_signed(val: float, thousands: bool = False) -> str:
     return f"${v:+,.2f}" if thousands else f"${v:+.2f}"
 
 
-def _format_capital_lines(g: Dict[str, Any], compact: bool) -> List[str]:
-    """Форматирует отдельно баланс сторон сетки (Поза vs Добор, факт/план) и заполнение стакана vs очереди по каждой стороне."""
+def _format_capital_lines(g: Dict[str, Any]) -> List[str]:
+    """Форматирует баланс сторон сетки (Поза vs Добор) и заполнение стакана vs очереди по каждой стороне."""
     pos_cap = float(g.get("pos_capital_usd", 0.0))
     open_u_cap = float(g.get("open_unload_capital_usd", 0.0))
     q_u_cap = float(g.get("queued_unload_capital_usd", max(0.0, pos_cap - open_u_cap)))
@@ -46,18 +46,6 @@ def _format_capital_lines(g: Dict[str, Any], compact: bool) -> List[str]:
 
     cur_u_pct = float(g.get("cur_unload_pct", 0.0))
     cur_a_pct = float(g.get("cur_acc_pct", 0.0))
-
-    if compact:
-        bal = (
-            f"  Баланс (План <code>${plan_cap:,.0f}</code>): "
-            f"Поза <code>${pos_cap:,.0f} ({cur_u_pct:.0f}%)</code> / Добор <code>${tot_a_cap:,.0f} ({cur_a_pct:.0f}%)</code>"
-        )
-        book = (
-            f"  Разгр: <code>{o_unl} (${open_u_cap:,.0f}/{o_u_pct:.0f}%)</code> • оч. <code>{q_unl} (${q_u_cap:,.0f}/{q_u_pct:.0f}%)</code>"
-            f" | Доб: <code>{o_acc} (${open_a_cap:,.0f}/{o_a_pct:.0f}%)</code> • оч. <code>{q_acc} (${q_a_cap:,.0f}/{q_a_pct:.0f}%)</code>"
-        )
-        return [bal, book]
-
     return [
         f"  Баланс (План <code>${plan_cap:,.0f}</code>): Поза <code>${pos_cap:,.0f} ({cur_u_pct:.0f}%)</code> / Добор <code>${tot_a_cap:,.0f} ({cur_a_pct:.0f}%)</code>",
         f"  Разгрузка: стакан <code>{o_unl} орд. (${open_u_cap:,.0f} / {o_u_pct:.0f}%)</code> | очер. <code>{q_unl} (${q_u_cap:,.0f} / {q_u_pct:.0f}%)</code>",
@@ -106,29 +94,6 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         if open_peels > 0
         else f"доборов: <b>{total_acc}</b> | fills: <b>{total_peels}</b>{avg_peel_tag}"
     )
-    active_detail = state.get("active_grids_detail") or []
-    pos_lines: List[str] = []
-    if active_detail:
-        pos_lines.append("")
-        pos_lines.append("📌 <b>Позиции по сторонам (Ping-Pong / капитал):</b>")
-        for g in active_detail:
-            emoji = "🟢" if g["side"] == "LONG" else "🔴"
-            peels = int(g.get("peels_count", 0))
-            fills = int(g.get("grid_fills_count", 0))
-            acc = int(g.get("accumulate_fills_count", max(0, fills - peels)))
-            real_net = float(g.get("realized_grid_net_usd", 0.0))
-            tot_v = float(g.get("total_cycle_pnl_usd", real_net + float(g.get("unrealized_pnl_usd", 0.0))))
-            avg_u = float(g.get("avg_peel_usd", 0.0))
-            avg_p = float(g.get("avg_peel_pct", 0.0))
-            peel_avg_s = f" (ср. <b>{_fmt_usd_signed(avg_u)}</b> / <code>{avg_p:+.2f}%</code>)" if peels > 0 else ""
-            cap_lines = _format_capital_lines(g, compact=True)
-            cap_s = ("\n" + "\n".join(cap_lines)) if cap_lines else ""
-            pos_lines.append(
-                f"• {emoji} <code>{g['symbol']}</code> {g['side']}: "
-                f"добор <code>{acc}</code> | fills <b>{peels}</b>{peel_avg_s} | "
-                f"Сеткой <b>{_fmt_usd_signed(real_net)}</b> | Σ <b>{_fmt_usd_signed(tot_v)}</b>{cap_s}"
-            )
-    pos_block = ("\n" + "\n".join(pos_lines)) if pos_lines else ""
     return (
         f"📊 <b>MarioGrid Analytics</b> (<code>{state['slot_id']}</code>)\n"
         f"Паспорт: <code>{state['strategy_id']}</code>\n"
@@ -142,7 +107,6 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         f"Ping-Pong: {fills_hdr}\n"
         f"Комиссии: <code>-${abs(state['total_fees_usd']):,.2f}</code> | Funding: <code>{_fmt_usd_signed(state['total_funding_usd'])}</code>\n"
         f"Активных сеток: <b>{open_l + open_s}</b> (<code>{open_l}L / {open_s}S</code>)"
-        f"{pos_block}"
         f"{ex_line}\n"
         f"🕒 <i>Обновлено: {upd_str}</i>"
     )
@@ -168,13 +132,21 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
             avg_u = float(g.get("avg_peel_usd", 0.0))
             avg_p = float(g.get("avg_peel_pct", 0.0))
             peel_s = f" (ср. <b>{_fmt_usd_signed(avg_u)}</b> / <code>+{avg_p:.2f}%</code>)" if peels > 0 else ""
-            cap_lines = _format_capital_lines(g, compact=False)
+            cap_lines = _format_capital_lines(g)
             cap_block = ("\n".join(cap_lines) + "\n") if cap_lines else ""
+            avg_step = float(g.get("avg_step_pct", 0.0))
+            plan_step_pnl = float(g.get("planned_step_pnl_usd", 0.0))
+            step_line = (
+                f"  Шаг: ср. <code>{avg_step:.2f}%</code> | План/шаг: <b>${plan_step_pnl:+.2f}</b>\n"
+                if avg_step > 0.0
+                else ""
+            )
             lines.append(
                 f"\n{emoji} <b>{g['symbol']} {g['side']}</b> [<code>L{cur_idx}/{tot}</code> | lim: <code>{g['open_limits']}</code>]\n"
                 f"  Цена: <code>{_fmt_num(g['cur_price'])}</code> | Avg: <code>{_fmt_num(g['avg_entry_price'])}</code> | Qty: <code>{_fmt_num(g['position_qty'])}</code>\n"
                 f"{cap_block}"
                 f"  Диапазон: <code>{_fmt_num(g['lower_price'])} .. {_fmt_num(g['upper_price'])}</code> | SL: <code>{_fmt_num(g['stop_loss_price'])}</code>\n"
+                f"{step_line}"
                 f"  Ping-Pong: добор: <code>{acc}</code> | fills: <b>{peels}</b>{peel_s}\n"
                 f"  Сеткой: <b>{_fmt_usd_signed(real_net)}</b> | Float: <b>{_fmt_usd_signed(unr_v)}</b> | Σ: <b>{_fmt_usd_signed(tot_v)}</b>"
             )

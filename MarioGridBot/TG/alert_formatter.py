@@ -212,27 +212,6 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                     if g.peels_count > 0
                     else ""
                 )
-                unl_s = (
-                    f" (ст.{g.open_unload_orders_count}=${g.open_unload_capital_usd:,.0f}/оч.{g.queued_unload_orders_count}=${g.queued_unload_capital_usd:,.0f})"
-                    if (g.open_unload_orders_count + g.queued_unload_orders_count) > 0
-                    else ""
-                )
-                tot_acc = g.open_acc_capital_usd + g.queued_acc_capital_usd
-                acc_s = (
-                    f" (ст.{g.open_acc_orders_count}=${g.open_acc_capital_usd:,.0f}/оч.{g.queued_acc_orders_count}=${g.queued_acc_capital_usd:,.0f})"
-                    if (g.open_acc_orders_count + g.queued_acc_orders_count) > 0
-                    else ""
-                )
-                pct_s = (
-                    f" | баланс <code>{g.cur_unload_pct:.0f}%/{g.cur_acc_pct:.0f}%</code>"
-                    if (g.cur_unload_pct + g.cur_acc_pct) > 0.0
-                    else ""
-                )
-                cap_s = (
-                    f" | Поза <code>${g.pos_capital_usd:,.0f}</code>{unl_s} / Добор <code>${tot_acc:,.0f}</code>{acc_s} / План <code>${g.planned_capital_usd:,.0f}</code>{pct_s}"
-                    if g.planned_capital_usd > 0.0 or g.pos_capital_usd > 0.0 or tot_acc > 0.0
-                    else ""
-                )
                 grid_net_s = f"${0.0 if abs(g.realized_grid_net_usd) < 0.005 else g.realized_grid_net_usd:+.2f}"
                 unr_s = f"${0.0 if abs(g.unrealized_pnl_usd) < 0.005 else g.unrealized_pnl_usd:+.2f}"
                 sum_s = f"${0.0 if abs(sum_pnl) < 0.005 else sum_pnl:+.2f}"
@@ -241,7 +220,7 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                     f"L<code>{g.cur_grid_index}/{tot}</code> | {lim_str}"
                     f"[<code>{lo_s}..{hi_s}</code>] SL=<code>{sl_s}</code> | "
                     f"добор=<code>{acc}</code> | fills=<b>{g.peels_count}</b>{peel_avg_s} | "
-                    f"Сеткой=<b>{grid_net_s}</b> | Float=<b>{unr_s}</b> (Σ <b>{sum_s}</b>){cap_s}"
+                    f"Сеткой=<b>{grid_net_s}</b> | Float=<b>{unr_s}</b> (Σ <b>{sum_s}</b>)"
                 )
     if snap.is_paused:
         lines.append("")

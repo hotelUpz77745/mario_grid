@@ -262,10 +262,14 @@ class GridPositionState:
                     queued_acc_usd += lvl.price * q
         return pos_usd, open_acc_usd, queued_acc_usd
 
-    def compute_capital_profile(self, current_price: Optional[float]) -> Dict[str, float | int]:
-        """Полная разбивка капитала, счётчиков разгрузки (орд./очер.) и % баланса сетки (сейчас/план)."""
+    def compute_capital_profile(
+        self,
+        current_price: Optional[float],
+        maker_fee_rate: float = 0.0002,
+    ) -> Dict[str, float | int]:
+        """Полная разбивка капитала, счётчиков стакан/очередь, ср. шаг % и плановый PnL за 1 срабатывание."""
         from MarioGridBot.CORE.capital_profile import compute_state_capital_profile
-        return compute_state_capital_profile(self, current_price)
+        return compute_state_capital_profile(self, current_price, maker_fee_rate=maker_fee_rate)
 
     def record_level_fill(
         self,

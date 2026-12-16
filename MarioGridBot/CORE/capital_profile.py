@@ -12,8 +12,9 @@ if TYPE_CHECKING:
 def compute_state_capital_profile(
     state: "GridPositionState",
     current_price: Optional[float],
+    maker_fee_rate: float = 0.0002,
 ) -> Dict[str, float | int]:
-    """Возвращает полную симметричную разбивку разгрузки и добора (стакан vs очередь в шт., $ и %; сейчас и план)."""
+    """Возвращает разбивку разгрузки/добора (стакан vs очередь), доли сторон и ср. шаг % / плановый PnL за шаг."""
     pos_usd, open_acc_usd, queued_acc_usd = state.compute_capital_breakdown(current_price)
     open_unl_cnt = 0
     queued_unl_cnt = 0
@@ -84,6 +85,34 @@ def compute_state_capital_profile(
     plan_unl_pct = (plan_unl_usd / plan_tot * 100.0) if plan_tot > 0.0 else 0.0
     cur_tot = pos_usd + acc_tot_usd
     cur_unl_pct = (pos_usd / cur_tot * 100.0) if cur_tot > 0.0 else plan_unl_pct
+
+    n_intervals = max(0, len(state.levels) - 1)
+    step_pct_sum = 0.0
+    step_pnl_sum = 0.0
+    valid_steps = 0
+    fee_r = max(0.0, float(maker_fee_rate))
+    for i in range(n_intervals):
+        p0 = float(state.levels[i].price)
+        p1 = float(state.levels[i + 1].price)
+        mid = (p0 + p1) * 0.5
+        if p0 <= 0.0 or p1 <= p0 or mid <= 0.0:
+            continue
+        step_pct_sum += ((p1 - p0) / mid) * 100.0
+        if len(state.interval_qtys) == n_intervals:
+            q_i = float(state.interval_qtys[i])
+        else:
+            lvl0, lvl1 = state.levels[i], state.levels[i + 1]
+            c_idx = state.cur_grid_index if state.cur_grid_index is not None else a_idx
+            if c_idx is not None and i < c_idx:
+                q_i = float(lvl0.order_qty if lvl0.order_qty > 0.0 else lvl0.base_qty)
+            else:
+                q_i = float(lvl1.order_qty if lvl1.order_qty > 0.0 else lvl1.base_qty)
+        if q_i > 0.0:
+            step_pnl_sum += ((p1 - p0) * q_i) - (fee_r * (p0 + p1) * q_i)
+        valid_steps += 1
+
+    avg_step_pct = (step_pct_sum / valid_steps) if valid_steps > 0 else 0.0
+    planned_step_pnl_usd = (step_pnl_sum / valid_steps) if valid_steps > 0 else 0.0
     return {
         "pos_usd": pos_usd,
         "open_unload_usd": open_unload_usd,
@@ -102,4 +131,6 @@ def compute_state_capital_profile(
         "cur_acc_pct": max(0.0, 100.0 - cur_unl_pct) if (cur_tot > 0.0 or plan_tot > 0.0) else 0.0,
         "plan_unload_pct": plan_unl_pct,
         "plan_acc_pct": max(0.0, 100.0 - plan_unl_pct) if plan_tot > 0.0 else 0.0,
+        "avg_step_pct": avg_step_pct,
+        "planned_step_pnl_usd": planned_step_pnl_usd,
     }

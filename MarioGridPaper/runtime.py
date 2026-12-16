@@ -338,6 +338,7 @@ class MarioGridPaperRuntime:
                 symbols=p.symbols,
                 store=analytics_store,
                 extrema_flush_sec=float(an_cfg["extrema_flush_sec"]),
+                maker_fee_rate=bf_cfg.maker_fee_rate,
             )
             aggregator = CandleAggregator(p.markov.candle_timeframe, history_maxlen=200)
             markov_engine = MarkovSignalEngine(p.markov, p.symbols)

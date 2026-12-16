@@ -27,12 +27,14 @@ class GridAnalyticsManager:
         symbols: Sequence[str],
         store: AnalyticsStorePort,
         extrema_flush_sec: float,
+        maker_fee_rate: float = 0.0002,
     ):
         self.slot_id = str(slot_id)
         self.strategy_id = str(strategy_id)
         self.start_balance_usd = float(start_balance_usd)
         self.store = store
         self.extrema_flush_sec = float(extrema_flush_sec)
+        self.maker_fee_rate = max(0.0, float(maker_fee_rate))
         self._last_extrema_flush_mono: float = 0.0
         self._state: Dict[str, Any] = self._load_or_init(list(symbols))
 
@@ -233,7 +235,7 @@ class GridAnalyticsManager:
             px = last_prices.get(gs.symbol, gs.avg_entry_price or gs.entry_price or 0.0)
             unr = gs.unrealized_pnl_usd(px)
             grid_net = gs.realized_grid_net_pnl_usd()
-            prof = gs.compute_capital_profile(px)
+            prof = gs.compute_capital_profile(px, self.maker_fee_rate)
             open_grid_gross += float(gs.realized_grid_pnl_usd)
             open_grid_fees += float(gs.accrued_fees_usd)
             open_entry_fees += float(gs.entry_fee_usd)
@@ -287,6 +289,8 @@ class GridAnalyticsManager:
                     "cur_acc_pct": round(float(prof["cur_acc_pct"]), 1),
                     "plan_unload_pct": round(float(prof["plan_unload_pct"]), 1),
                     "plan_acc_pct": round(float(prof["plan_acc_pct"]), 1),
+                    "avg_step_pct": round(float(prof["avg_step_pct"]), 2),
+                    "planned_step_pnl_usd": round(float(prof["planned_step_pnl_usd"]), 4),
                     "grid_mode": gs.grid_mode,
                     "atr_cap_mode": gs.atr_cap_mode,
                     "rebuilds_count": gs.rebuilds_count,
