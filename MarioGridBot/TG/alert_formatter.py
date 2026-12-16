@@ -148,12 +148,22 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                 lo_s = f"{g.lower_price:.6g}" if g.lower_price is not None else "—"
                 hi_s = f"{g.upper_price:.6g}" if g.upper_price is not None else "—"
                 sl_s = f"{g.stop_loss_price:.6g}" if g.stop_loss_price is not None else "—"
+                peel_avg_s = (
+                    f" ср.<code>${g.avg_peel_usd:+.2f}/{g.avg_peel_pct:+.2f}%</code>,"
+                    if g.peels_count > 0
+                    else ""
+                )
+                cap_s = (
+                    f" | Поза <code>${g.pos_capital_usd:,.0f}</code> / Сетка(орд/оч) <code>${g.open_acc_capital_usd:,.0f}/${g.queued_acc_capital_usd:,.0f}</code> / План <code>${g.planned_capital_usd:,.0f}</code>"
+                    if g.planned_capital_usd > 0.0 or g.pos_capital_usd > 0.0
+                    else ""
+                )
                 lines.append(
                     f"{emoji} <code>{g.symbol}</code> {g.side}: "
                     f"L<code>{g.cur_grid_index}/{tot}</code> | {lim_str}"
                     f"[<code>{lo_s}..{hi_s}</code>] SL=<code>{sl_s}</code> | "
-                    f"пиллинг=<b>{g.peels_count}</b> (fills=<code>{g.grid_fills_count}</code>) | "
-                    f"Сеткой=<b>${g.realized_grid_net_usd:+.2f}</b> | Float=<b>${g.unrealized_pnl_usd:+.2f}</b> (Σ <b>${sum_pnl:+.2f}</b>)"
+                    f"пиллинг=<b>{g.peels_count}</b> ({peel_avg_s}fills=<code>{g.grid_fills_count}</code>) | "
+                    f"Сеткой=<b>${g.realized_grid_net_usd:+.2f}</b> | Float=<b>${g.unrealized_pnl_usd:+.2f}</b> (Σ <b>${sum_pnl:+.2f}</b>){cap_s}"
                 )
     if snap.is_paused:
         lines.append("")

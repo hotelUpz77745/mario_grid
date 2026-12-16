@@ -238,7 +238,7 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(expected_real_net, real_before_partial + 11.95, places=6)
             self.assertAlmostEqual(
                 fsm.get_equity_usd(),
-                1000.0 + expected_real_net + expected_float,
+                1000.0 + expected_real_net + expected_float - st.entry_fee_usd,
                 places=4,
             )
             self.assertAlmostEqual(analytics.state["open_realized_grid_pnl_usd"], round(expected_real_net, 4), places=4)
@@ -345,9 +345,12 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
             grids_html = format_active_grids_html(analytics.state)
             brief = build_active_grid_brief(st, unload_lvl2.price, 5, True)
             self.assertEqual(brief.peels_count, 2)
-            self.assertIn("Позиции (пиллинг / сетка)", dash_html)
+            self.assertIn("Позиции по сторонам (пиллинг / капитал)", dash_html)
             self.assertIn("пиллинг <b>2</b>", dash_html)
-            self.assertIn("Пиллинг (Ping-Pong): <b>2</b> (добор: <code>1</code> | fills: <code>3</code>)", grids_html)
+            self.assertIn("ср. чек:", dash_html)
+            self.assertIn("Капитал: Поза", dash_html)
+            self.assertIn("Пиллинг (Ping-Pong): <b>2</b>", grids_html)
+            self.assertIn("В сетке(орд./очер.):", grids_html)
 
             # 4) Миграция старого runtime/analytics JSON без полей peels_count/peels_total
             legacy_state_dict = st.to_dict()

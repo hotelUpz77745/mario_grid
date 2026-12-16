@@ -179,7 +179,7 @@ class SpecManager:
             return 0.0
         spec = self.get_spec(symbol)
         d_qty = Decimal(str(qty))
-        rounded = (d_qty / spec.step_size).quantize(Decimal("1"), rounding=ROUND_DOWN) * spec.step_size
+        rounded = (d_qty / spec.step_size + Decimal("1e-9")).quantize(Decimal("1"), rounding=ROUND_DOWN) * spec.step_size
         if rounded < spec.min_qty:
             return 0.0
         return float(rounded)

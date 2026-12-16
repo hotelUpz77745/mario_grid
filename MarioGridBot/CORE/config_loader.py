@@ -339,6 +339,8 @@ class GridConfig:
     sl_atr_mult: float
     tp_atr_mult: float
     target_step_ratio: float
+    min_step_ratio: float
+    max_step_ratio: float
     atr_cap_mode: str  # 'cap_sl_pct' | 'auto_widen_step' | 'strict_skip'
     max_sl_span_ratio: float
     max_total_intervals: int
@@ -365,8 +367,10 @@ class GridConfig:
         sl_m = float(raw["sl_atr_mult"])
         tp_m = float(raw["tp_atr_mult"])
         step_r = _pct_to_ratio(raw["target_step_pct"])
-        if sl_m <= 0.0 or tp_m <= 0.0 or step_r <= 0.0:
-            raise ValueError("sl_atr_mult, tp_atr_mult and target_step_pct must be > 0")
+        min_step_r = _pct_to_ratio(raw["min_step_pct"])
+        max_step_r = _pct_to_ratio(raw["max_step_pct"])
+        if sl_m <= 0.0 or tp_m <= 0.0 or step_r <= 0.0 or min_step_r <= 0.0 or max_step_r < min_step_r:
+            raise ValueError("sl_atr_mult, tp_atr_mult and step bounds must be > 0 with max_step_pct >= min_step_pct")
         max_iv = int(raw["max_total_intervals"])
         if max_iv < 2:
             raise ValueError("max_total_intervals must be >= 2")
@@ -382,6 +386,8 @@ class GridConfig:
             sl_atr_mult=sl_m,
             tp_atr_mult=tp_m,
             target_step_ratio=step_r,
+            min_step_ratio=min_step_r,
+            max_step_ratio=max_step_r,
             atr_cap_mode=cap_mode,
             max_sl_span_ratio=_pct_to_ratio(raw["max_sl_span_pct"]),
             max_total_intervals=max_iv,

@@ -472,13 +472,15 @@ class MarioGridRuntime:
         await refresh_funding_rates(self.public_client, self.slots)
         return total_bars
 
-    async def on_price_tick(self, tick: PriceTick) -> None:
+    def _on_raw_price_tick(self, tick: PriceTick) -> None:
         if self.watchdog is not None:
             self.watchdog.record_price_tick()
-        sym = tick.symbol
         for slot in self.slots:
-            if sym in slot.passport.symbols:
-                slot.fsm.on_price_tick(sym, tick.price)
+            if tick.symbol in slot.passport.symbols:
+                slot.fsm.on_price_tick(tick.symbol, tick.price)
+
+    async def on_price_tick(self, tick: PriceTick) -> None:
+        self._on_raw_price_tick(tick)
 
     async def on_closed_candle(self, interval: str, candle: Candle) -> None:
         """Принимает официальную закрытую биржевую OHLCV-свечу (<sym>@kline_<tf> или REST-догонялка)."""
@@ -560,6 +562,7 @@ class MarioGridRuntime:
                             self.on_price_tick,
                             on_closed_candle=self.on_closed_candle,
                             on_reconnected=self._catchup_closed_candles_on_reconnect,
+                            on_raw_tick=self._on_raw_price_tick,
                         ),
                         name="mg_price_ws",
                     ),

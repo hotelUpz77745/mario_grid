@@ -14,6 +14,12 @@ from MarioGridBot.c_log import UnifiedLogger
 from MarioGridBot.CORE.events import OrderTradeUpdateEvent, PositionUpdateEvent
 from MarioGridBot.CORE.models import OrderSideType, SideType
 from MarioGridBot.CORE.spec_manager import SpecManager
+from MarioGridPaper.BROKER.paper_broker_helpers import (
+    build_live_pos_event,
+    find_crossed_order_ids,
+    has_crossed_limit,
+    is_limit_crossed,
+)
 from MarioGridPaper.STORAGE.paper_broker_store import PaperBrokerStore
 
 
@@ -269,11 +275,11 @@ class PaperGridBroker:
         return exec_qty, realized_pnl, fee_usd, ord_ev, pos_ev
 
     def _is_crossed(self, order_side: OrderSideType, limit_px: float, market_px: float) -> bool:
-        if market_px <= 0.0:
-            return False
-        if self.cfg.fill_on_touch:
-            return (market_px <= limit_px) if order_side == "BUY" else (market_px >= limit_px)
-        return (market_px < limit_px) if order_side == "BUY" else (market_px > limit_px)
+        return is_limit_crossed(order_side, limit_px, market_px, self.cfg.fill_on_touch)
+
+    def has_crossed_order(self, symbol: str, price: float) -> bool:
+        """Синхронно проверяет без блокировки WS, пересекла ли цена любую открытую лимитку символа."""
+        return has_crossed_limit(self._open_orders, symbol, price, self.cfg.fill_on_touch)
 
     def _schedule_pending_flush(self) -> None:
         try:
@@ -284,14 +290,15 @@ class PaperGridBroker:
             pass
 
     async def flush_pending_events(self) -> int:
-        """Асинхронно доставляет накопленные события немедленно-исполненных лимиток вне лока FSM."""
+        """Асинхронно доставляет события немедленных ордеров: сначала живую позицию, затем OrderTradeUpdateEvent."""
         delivered = 0
         while self._pending_events:
             ord_ev, pos_ev = self._pending_events.popleft()
+            live_pos_ev = build_live_pos_event(self._positions, self.qty_zero_epsilon, pos_ev)
+            if self.on_position_update is not None:
+                await self.on_position_update(live_pos_ev)
             if self.on_order_update is not None:
                 await self.on_order_update(ord_ev)
-            if self.on_position_update is not None:
-                await self.on_position_update(pos_ev)
             delivered += 1
         return delivered
 
@@ -484,7 +491,7 @@ class PaperGridBroker:
     # -------------------- Live Tick Matching Engine --------------------
 
     async def on_price_tick(self, symbol: str, price: float, event_time_ms: int) -> int:
-        """Исполняет задетые виртуальные LIMIT-ордера на живом тике и доставляет события в FSM."""
+        """Исполняет задетые виртуальные LIMIT-ордера на тике каскадом с пересканированием книги и доставкой в FSM."""
         sym = symbol.upper().strip()
         px = float(price)
         if px <= 0.0:
@@ -492,56 +499,32 @@ class PaperGridBroker:
         self.last_prices[sym] = px
         await self.flush_pending_events()
 
-        buy_hits: List[Tuple[float, int]] = []
-        sell_hits: List[Tuple[float, int]] = []
-        for oid, o in self._open_orders.items():
-            if str(o.get("symbol", "")).upper() != sym:
-                continue
-            o_side: OrderSideType = str(o["side"]).upper()  # type: ignore[assignment]
-            o_px = float(o["price"])
-            if self._is_crossed(o_side, o_px, px):
-                if o_side == "BUY":
-                    buy_hits.append((o_px, oid))
-                else:
-                    sell_hits.append((o_px, oid))
-
-        buy_hits.sort(key=lambda item: item[0], reverse=True)
-        sell_hits.sort(key=lambda item: item[0])
-        ordered_ids = [oid for _, oid in buy_hits] + [oid for _, oid in sell_hits]
-
         fills = 0
-        for oid in ordered_ids:
-            o = self._open_orders.get(oid)
+        for _ in range(128):
+            ordered_ids = find_crossed_order_ids(self._open_orders, sym, px, self.cfg.fill_on_touch)
+            if not ordered_ids:
+                break
+            o = self._open_orders.pop(ordered_ids[0], None)
             if o is None:
                 continue
-            self._open_orders.pop(oid, None)
-            o_px = float(o["price"])
-            o_qty = float(o["origQty"])
-            o_side = str(o["side"]).upper()  # type: ignore[assignment]
-            p_side = str(o["positionSide"]).upper()  # type: ignore[assignment]
+            o_px, o_qty = float(o["price"]), float(o["origQty"])
+            o_side: OrderSideType = str(o["side"]).upper()  # type: ignore[assignment]
+            p_side: SideType = str(o["positionSide"]).upper()  # type: ignore[assignment]
             applied = self._apply_fill(
-                order_id=oid,
-                client_order_id=str(o.get("clientOrderId", "")),
-                symbol=sym,
-                order_side=o_side,
-                position_side=p_side,
-                order_type="LIMIT",
-                order_price=o_px,
-                fill_price=o_px,
-                qty=o_qty,
-                fee_rate=self.cfg.maker_fee_rate,
-                now_ms=int(event_time_ms),
+                order_id=ordered_ids[0], client_order_id=str(o.get("clientOrderId", "")), symbol=sym,
+                order_side=o_side, position_side=p_side, order_type="LIMIT", order_price=o_px,
+                fill_price=o_px, qty=o_qty, fee_rate=self.cfg.maker_fee_rate, now_ms=int(event_time_ms),
             )
             if applied is None:
                 self._persist()
                 continue
-            _, _, _, ord_ev, pos_ev = applied
             fills += 1
+            live_pos = build_live_pos_event(self._positions, self.qty_zero_epsilon, applied[4])
             if self.on_position_update is not None:
-                await self.on_position_update(pos_ev)
+                await self.on_position_update(live_pos)
             if self.on_order_update is not None:
-                await self.on_order_update(ord_ev)
-        await self.flush_pending_events()
+                await self.on_order_update(applied[3])
+            await self.flush_pending_events()
         return fills
 
     # -------------------- IncomeCollectorPort --------------------

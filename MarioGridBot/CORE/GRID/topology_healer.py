@@ -72,6 +72,7 @@ def build_active_grid_brief(
     """Формирует иммутабельный ActiveGridBrief с накопленным PnL сетки, плавающим PnL и счётчиком окна лимиток."""
     slider = state.cur_grid_index if state.cur_grid_index is not None else (state.anchor_index or 0)
     acc_w, unl_w = select_active_window_indices(state, slider, max_per_side, rebuy_on_unload_fill)
+    pos_cap, open_acc_cap, queued_acc_cap = state.compute_capital_breakdown(current_price)
     return ActiveGridBrief(
         symbol=state.symbol,
         side=state.side,
@@ -86,6 +87,12 @@ def build_active_grid_brief(
         open_limits_count=sum(1 for lvl in state.levels if lvl.status == "OPEN"),
         target_limits_count=len(acc_w) + len(unl_w),
         peels_count=state.peels_count,
+        pos_capital_usd=round(pos_cap, 2),
+        open_acc_capital_usd=round(open_acc_cap, 2),
+        queued_acc_capital_usd=round(queued_acc_cap, 2),
+        planned_capital_usd=round(float(state.allocated_notional_usd or 0.0), 2),
+        avg_peel_usd=round(state.avg_peel_usd(), 4),
+        avg_peel_pct=round(state.avg_peel_pct(), 3),
     )
 
 
@@ -217,28 +224,22 @@ class GridTopologyHealer:
         saved_idx = state.cur_grid_index if state.cur_grid_index is not None else (state.anchor_index or 0)
         saved_idx = max(0, min(n_levels - 1, int(saved_idx)))
 
+        def _expected_qty_at(cand: int) -> float:
+            if len(state.interval_qtys) == max(0, n_levels - 1):
+                return sum(state.interval_qtys[cand:]) if state.side == "LONG" else sum(state.interval_qtys[:cand])
+            idxs = range(cand + 1, n_levels) if state.side == "LONG" else range(0, cand)
+            return sum(state.levels[j].base_qty for j in idxs)
+
         # 1. Оценка требуемого числа разгрузочных уровней по живому объёму позиции
         qty_inferred_idx: Optional[int] = None
         abs_qty = abs(float(live_position_qty))
         if abs_qty > self.qty_zero_epsilon:
-            if state.side == "LONG":
-                # Разгрузочные уровни для LONG: (slider + 1 .. n_levels - 1)
-                best_err = float("inf")
-                for cand in range(n_levels):
-                    unload_sum = sum(state.levels[j].base_qty for j in range(cand + 1, n_levels))
-                    err = abs(unload_sum - abs_qty)
-                    if err < best_err:
-                        best_err = err
-                        qty_inferred_idx = cand
-            else:
-                # Разгрузочные уровни для SHORT: (0 .. slider - 1)
-                best_err = float("inf")
-                for cand in range(n_levels):
-                    unload_sum = sum(state.levels[j].base_qty for j in range(0, cand))
-                    err = abs(unload_sum - abs_qty)
-                    if err < best_err:
-                        best_err = err
-                        qty_inferred_idx = cand
+            best_err = float("inf")
+            for cand in range(n_levels):
+                err = abs(_expected_qty_at(cand) - abs_qty)
+                if err < best_err:
+                    best_err = err
+                    qty_inferred_idx = cand
 
         # 2. Пустые уровни (где сейчас нет живого ордера на бирже)
         empty_indices = [i for i in range(n_levels) if not by_level[i]]
@@ -251,8 +252,15 @@ class GridTopologyHealer:
         # 3. Проверяем, не ушла ли цена через соседний уровень, на котором ордер уже исчез (исполнился офлайн)
         if current_price > 0.0 and empty_indices:
             nearest_empty = min(empty_indices, key=lambda i: abs(state.levels[i].price - current_price))
-            # Передвигаем ползунок только если saved_idx перестал быть пустым ИЛИ цена пересекла соседний пустой уровень
+            # Edge 4 fix: не перепрыгиваем через FAILED/IDLE дыру, если физический объём позы всё ещё соответствует saved_idx
             saved_has_order = bool(by_level[saved_idx])
+            if not saved_has_order and nearest_empty != saved_idx and abs_qty > self.qty_zero_epsilon:
+                edge_q = max(self.qty_zero_epsilon, state.interval_qty_for_level(nearest_empty))
+                saved_matches = abs(_expected_qty_at(saved_idx) - abs_qty) <= (0.25 * edge_q)
+                nearest_matches = abs(_expected_qty_at(nearest_empty) - abs_qty) <= (0.25 * edge_q)
+                if saved_matches and not nearest_matches:
+                    return saved_idx
+            # Передвигаем ползунок только если saved_idx перестал быть пустым ИЛИ цена пересекла соседний пустой уровень
             if saved_has_order:
                 return nearest_empty
             if nearest_empty != saved_idx:
@@ -386,14 +394,13 @@ class GridTopologyHealer:
                 continue
 
             if exp_role == "ACCUMULATE":
-                raw_qty = lvl.base_qty if lvl.base_qty > 0.0 else (state.single_level_qty or 0.0)
+                raw_qty = state.interval_qty_for_level(lvl.index)
                 qty = self.spec_manager.round_qty(state.symbol, raw_qty)
             else:
                 if remaining_unload_qty <= self.qty_zero_epsilon:
                     continue
-                if final_edge_idx is not None and lvl.index == final_edge_idx and lvl.order_qty > 0.0:
-                    target_q = lvl.order_qty
-                else:
+                target_q = state.interval_qty_for_level(lvl.index)
+                if target_q <= 0.0:
                     target_q = lvl.base_qty if lvl.base_qty > 0.0 else (state.single_level_qty or 0.0)
                 alloc_q = min(target_q, remaining_unload_qty)
                 qty = self.spec_manager.round_qty(state.symbol, alloc_q)

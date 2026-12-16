@@ -282,10 +282,14 @@ class TestProductionHardening(unittest.IsolatedAsyncioTestCase):
             cfg=WsPriceStreamConfig(chunk_size=80, ping_sec=15.0, reconnect_min_sec=1.0, reconnect_max_sec=25.0, throttle_ms=100),
             kline_intervals=["4h"],
         )
-        url = ws.make_url(["ETHUSDT", "SOLUSDT"])
-        self.assertIn("ethusdt@trade", url)
-        self.assertIn("ethusdt@kline_4h", url)
-        self.assertIn("solusdt@kline_4h", url)
+        pub_url = ws.make_public_url(["ETHUSDT", "SOLUSDT"])
+        mkt_url = ws.make_market_url(["ETHUSDT", "SOLUSDT"])
+        self.assertIn("/public/stream?streams=", pub_url)
+        self.assertIn("ethusdt@trade", pub_url)
+        self.assertNotIn("kline", pub_url)
+        self.assertIn("/market/stream?streams=", mkt_url)
+        self.assertIn("ethusdt@kline_4h", mkt_url)
+        self.assertIn("solusdt@kline_4h", mkt_url)
 
         open_kline = {
             "stream": "ethusdt@kline_4h",

@@ -35,7 +35,7 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
         p = StrictConfigLoader.load_strategy_passport(
             STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "test_slot", slot_cfg
         )
-        self.assertEqual(len(p.symbols), 14)
+        self.assertEqual(len(p.symbols), 20)
         self.assertTrue(p.hedge_mode)
         self.assertAlmostEqual(p.markov.min_edge_ratio, 0.15, places=8)
         self.assertAlmostEqual(p.markov.min_efficiency_ratio or 0.0, 0.25, places=8)
@@ -43,7 +43,10 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
         self.assertEqual(p.grid.mode, "atr_range")
         self.assertAlmostEqual(p.grid.sl_atr_mult, 5.0, places=8)
         self.assertAlmostEqual(p.grid.tp_atr_mult, 30.0, places=8)
-        self.assertAlmostEqual(p.grid.target_step_ratio, 0.02, places=8)
+        self.assertAlmostEqual(p.grid.target_step_ratio, 0.015, places=8)
+        self.assertAlmostEqual(p.grid.min_step_ratio, 0.01, places=8)
+        self.assertAlmostEqual(p.grid.max_step_ratio, 0.02, places=8)
+        self.assertEqual(p.grid.max_total_intervals, 80)
         self.assertEqual(p.grid.atr_cap_mode, "cap_sl_pct")
         self.assertAlmostEqual(p.grid.max_sl_span_ratio, 0.30, places=8)
         self.assertEqual(p.grid.rebuild_interval_days, 3)
@@ -62,7 +65,7 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
         self.assertFalse(p.market_sentinel.enabled)
         self.assertTrue(p.portfolio_risk.enabled)
         self.assertTrue(p.portfolio_risk.funding_guard_enabled)
-        self.assertIsNone(p.portfolio_risk.max_same_side_grids)
+        self.assertEqual(p.portfolio_risk.max_same_side_grids, 5)
 
     def test_missing_key_raises_key_error(self) -> None:
         app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
@@ -142,7 +145,7 @@ class TestStrictConfigAndMarkov(unittest.TestCase):
             STRATEGIES_DIR / str(paper_tier2_slot["passport"]), "markov_grid_paper_tier2", paper_tier2_slot
         )
 
-        self.assertEqual(len(p_tier2.symbols), 18)
+        self.assertEqual(len(p_tier2.symbols), 9)
         self.assertEqual(p_tier2.symbols, p_paper_t2.symbols)
         self.assertEqual(set(p_main.symbols) & set(p_tier2.symbols), set())
         self.assertAlmostEqual(p_tier2.sizing.risk_per_trade_equity_ratio or 0.0, 0.012, places=8)

@@ -191,6 +191,7 @@ class GridOrderExecutor:
                 lvl.status = "IDLE"
             elif lvl.index in plan.matched_orders:
                 lvl.order_id = plan.matched_orders[lvl.index]
+                lvl.order_qty = lvl.order_qty if lvl.order_qty > 0.0 else state.interval_qty_for_level(lvl.index)
                 lvl.status = "OPEN"
             elif lvl.status == "FILLED" and lvl.order_id is not None and lvl.index not in planned_indices:
                 # Сохраняем незакрытое событие немедленного исполнения до прихода ORDER_TRADE_UPDATE

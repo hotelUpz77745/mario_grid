@@ -77,14 +77,18 @@ class BinanceHotPriceStream:
                 await self._session.close()
         self._session = None
 
+    def make_public_url(self, symbols: List[str]) -> str:
+        """Комбинированный public-поток тиков (`<sym>@trade`) для Binance USD-M Futures (`/public/stream`)."""
+        streams = [f"{s.lower()}@trade" for s in symbols]
+        return f"{self.ws_base_url}/public/stream?streams={'/'.join(streams)}"
+
+    def make_market_url(self, symbols: List[str]) -> str:
+        """Комбинированный market-поток свечей (`<sym>@kline_<tf>`) для Binance USD-M Futures (`/market/stream`)."""
+        streams = [f"{s.lower()}@kline_{iv}" for s in symbols for iv in self.kline_intervals]
+        return f"{self.ws_base_url}/market/stream?streams={'/'.join(streams)}"
+
     def make_url(self, symbols: List[str]) -> str:
-        streams: List[str] = []
-        for s in symbols:
-            sl = s.lower()
-            streams.append(f"{sl}@trade")
-            for iv in self.kline_intervals:
-                streams.append(f"{sl}@kline_{iv}")
-        return f"{self.ws_base_url}/stream?streams={'/'.join(streams)}"
+        return self.make_public_url(symbols)
 
     @staticmethod
     def parse_tick(payload: Dict[str, object]) -> Optional[PriceTick]:
@@ -166,12 +170,14 @@ class BinanceHotPriceStream:
 
     async def _run_chunk(
         self,
-        chunk_syms: List[str],
+        url: str,
+        label: str,
+        set_ready: bool,
         on_tick: Callable[[PriceTick], Awaitable[None]],
+        on_raw_tick: Optional[Callable[[PriceTick], None]],
         on_closed_candle: Optional[Callable[[str, Candle], Awaitable[None]]],
         on_reconnected: Optional[Callable[[], Awaitable[None]]],
     ) -> None:
-        url = self.make_url(chunk_syms)
         backoff = self.cfg.reconnect_min_sec
         connected_once = False
 
@@ -179,11 +185,10 @@ class BinanceHotPriceStream:
             try:
                 assert self._session is not None
                 async with self._session.ws_connect(url, heartbeat=self.cfg.ping_sec, max_msg_size=0) as ws:
-                    self.ready.set()
+                    if set_ready:
+                        self.ready.set()
                     backoff = self.cfg.reconnect_min_sec
-                    self.logger.info(
-                        f"Price WS connected ({len(chunk_syms)} symbols, klines={self.kline_intervals})"
-                    )
+                    self.logger.info(f"Price WS connected [{label}]")
                     if connected_once and on_reconnected is not None:
                         t_rec = asyncio.create_task(self._run_reconnect_hook(on_reconnected), name="price_ws_catchup")
                         self._bg_tasks.add(t_rec)
@@ -215,6 +220,8 @@ class BinanceHotPriceStream:
                             tick = self.parse_tick(payload)
                             if tick is None:
                                 continue
+                            if on_raw_tick is not None:
+                                on_raw_tick(tick)
                             if self._should_emit(tick.symbol, tick.event_time_ms):
                                 await on_tick(tick)
                     finally:
@@ -225,7 +232,7 @@ class BinanceHotPriceStream:
                 raise
             except Exception as exc:
                 if not self._stop.is_set():
-                    self.logger.warning(f"Price WS disconnected ({exc}); reconnect in {backoff:.1f}s")
+                    self.logger.warning(f"Price WS [{label}] disconnected ({exc}); reconnect in {backoff:.1f}s")
             if not self._stop.is_set():
                 await asyncio.sleep(backoff + random.uniform(0.0, 0.5))
                 backoff = min(self.cfg.reconnect_max_sec, backoff * 2.0)
@@ -276,6 +283,7 @@ class BinanceHotPriceStream:
         on_tick: Callable[[PriceTick], Awaitable[None]],
         on_closed_candle: Optional[Callable[[str, Candle], Awaitable[None]]] = None,
         on_reconnected: Optional[Callable[[], Awaitable[None]]] = None,
+        on_raw_tick: Optional[Callable[[PriceTick], None]] = None,
     ) -> None:
         if not self.symbols:
             self.logger.warning("Price WS started with empty symbols list")
@@ -290,19 +298,47 @@ class BinanceHotPriceStream:
                     self._candle_worker(self._candle_queue, on_closed_candle),
                     name="price_ws_candles",
                 )
-            streams_per_sym = 1 + len(self.kline_intervals)
-            syms_per_chunk = max(1, self.cfg.chunk_size // streams_per_sym)
-            chunks = [
-                self.symbols[i : i + syms_per_chunk]
-                for i in range(0, len(self.symbols), syms_per_chunk)
+            chunk_sz = max(1, int(self.cfg.chunk_size))
+            pub_chunks = [
+                self.symbols[i : i + chunk_sz]
+                for i in range(0, len(self.symbols), chunk_sz)
             ]
             self._tasks = [
                 asyncio.create_task(
-                    self._run_chunk(chunk, on_tick, on_closed_candle, on_reconnected),
-                    name=f"price_ws_{idx}",
+                    self._run_chunk(
+                        self.make_public_url(chunk),
+                        f"public/trade {len(chunk)} syms",
+                        True,
+                        on_tick,
+                        on_raw_tick,
+                        None,
+                        None if (on_closed_candle is not None and self.kline_intervals) else on_reconnected,
+                    ),
+                    name=f"price_ws_pub_{idx}",
                 )
-                for idx, chunk in enumerate(chunks)
+                for idx, chunk in enumerate(pub_chunks)
             ]
+            if on_closed_candle is not None and self.kline_intervals:
+                syms_per_mkt = max(1, chunk_sz // len(self.kline_intervals))
+                mkt_chunks = [
+                    self.symbols[i : i + syms_per_mkt]
+                    for i in range(0, len(self.symbols), syms_per_mkt)
+                ]
+                for idx, chunk in enumerate(mkt_chunks):
+                    self._tasks.append(
+                        asyncio.create_task(
+                            self._run_chunk(
+                                self.make_market_url(chunk),
+                                f"market/kline_{','.join(self.kline_intervals)} {len(chunk)} syms",
+                                False,
+                                on_tick,
+                                None,
+                                on_closed_candle,
+                                on_reconnected,
+                            ),
+                            name=f"price_ws_mkt_{idx}",
+                        )
+                    )
             await asyncio.gather(*self._tasks)
         finally:
             await self.aclose()

@@ -137,7 +137,8 @@ class PositionLifecycleFSM:
         )
 
     def get_equity_usd(self) -> float:
-        return max(0.0, self.realized_balance_usd + self.calc_open_realized_net_pnl_usd() + self.calc_unrealized_pnl_usd())
+        entry_fees = sum(float(st.entry_fee_usd or 0.0) for st in self.get_active_states())
+        return max(0.0, self.realized_balance_usd + self.calc_open_realized_net_pnl_usd() + self.calc_unrealized_pnl_usd() - entry_fees)
 
     def _persist(self, symbol: str) -> None:
         sym = symbol.upper().strip()
@@ -335,6 +336,7 @@ class PositionLifecycleFSM:
                 upper_price=active_bp.upper_price, stop_loss_price=active_bp.stop_loss_price,
                 anchor_index=active_bp.anchor_index, single_level_qty=active_bp.single_level_qty,
                 levels=active_bp.levels, entry_fee_usd=(fill_qty * fill_px) * self.taker_fee_rate, opened_ts_ms=now_ms,
+                interval_qtys=active_bp.interval_qtys,
             )
             self._persist(sym)
 
@@ -375,7 +377,7 @@ class PositionLifecycleFSM:
                     lower_price=plan.lower_price, upper_price=plan.upper_price, stop_loss_price=plan.stop_loss_price,
                     anchor_index=plan.anchor_index, cur_grid_index=plan.cur_grid_index,
                     single_level_qty=plan.single_level_qty, levels=plan.levels,
-                    current_atr=current_atr, rebuild_ts_ms=now_ts_ms,
+                    current_atr=current_atr, rebuild_ts_ms=now_ts_ms, interval_qtys=plan.interval_qtys,
                 )
                 self._persist(sym)
                 placed = await self.executor.place_initial_grid(state)
@@ -404,7 +406,7 @@ class PositionLifecycleFSM:
             return
         async with self._lock(sym):
             state = self.states[sym][side]
-            if state.lifecycle != PositionLifecycleState.ACTIVE or not state.has_saved_grid():
+            if state.lifecycle not in (PositionLifecycleState.ACTIVE, PositionLifecycleState.PLACING_GRID) or not state.has_saved_grid():
                 return
             level = self._find_level(state, event)
             if level is None:

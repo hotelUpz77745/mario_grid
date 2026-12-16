@@ -237,7 +237,7 @@ class CycleFinalizer:
                 ((exit_price - avg_px) * rem_qty) if side == "LONG" else ((avg_px - exit_price) * rem_qty)
             )
             gross_pnl = state.realized_grid_pnl_usd + close_gross
-            fees_usd = state.accrued_fees_usd + (exit_price * rem_qty) * self.taker_fee_rate
+            fees_usd = state.entry_fee_usd + state.accrued_fees_usd + (exit_price * rem_qty) * self.taker_fee_rate
             funding_usd = 0.0
             net_pnl = gross_pnl - fees_usd
 
@@ -263,4 +263,6 @@ class CycleFinalizer:
             initial_sl_risk_usd=float(state.initial_sl_risk_usd or 0.0),
             rebuilds_count=int(state.rebuilds_count),
             peels_count=int(state.peels_count),
+            peel_realized_net_usd=round(float(state.peel_realized_net_usd), 6),
+            peel_move_pct_sum=round(float(state.peel_move_pct_sum), 6),
         )

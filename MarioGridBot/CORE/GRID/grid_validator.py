@@ -63,25 +63,33 @@ class GridValidator:
                 f"minNotional {spec.min_notional_usd} (+{self.min_notional_safety_ratio * 100:.1f}%)"
             )
 
-        # Валидация каждого рабочего лимитного уровня
+        # Валидация каждого рабочего лимитного уровня и сохранности объёмов рёбер
         acc_cnt = 0
         unl_cnt = 0
+        unload_sum = 0.0
         for lvl in bp.levels:
             if lvl.role == "ANCHOR":
                 continue
+            q = lvl.order_qty if lvl.order_qty > 0.0 else lvl.base_qty
             if lvl.role == "ACCUMULATE":
                 acc_cnt += 1
             elif lvl.role == "UNLOAD":
                 unl_cnt += 1
-            if lvl.base_qty < float(spec.min_qty):
-                errors.append(f"Level[{lvl.index}] qty={lvl.base_qty} < min_qty={spec.min_qty}")
+                unload_sum += q
+            if q < float(spec.min_qty):
+                errors.append(f"Level[{lvl.index}] qty={q} < min_qty={spec.min_qty}")
             elif not self.spec_manager.check_min_notional(
-                sym, lvl.base_qty, lvl.price, safety_ratio=self.min_notional_safety_ratio
+                sym, q, lvl.price, safety_ratio=self.min_notional_safety_ratio
             ):
                 errors.append(
-                    f"Level[{lvl.index}] notional {lvl.base_qty * lvl.price:.2f} < "
+                    f"Level[{lvl.index}] notional {q * lvl.price:.2f} < "
                     f"minNotional {spec.min_notional_usd} (+{self.min_notional_safety_ratio * 100:.1f}%)"
                 )
+
+        if bp.interval_qtys and len(bp.interval_qtys) != (len(bp.levels) - 1):
+            errors.append(f"interval_qtys len={len(bp.interval_qtys)} != levels-1={len(bp.levels) - 1}")
+        if unl_cnt > 0 and abs(unload_sum - bp.initial_entry_qty) > max(float(spec.step_size) * 1.01, 1e-8):
+            errors.append(f"unload sum {unload_sum} != initial_entry_qty {bp.initial_entry_qty}")
 
         if acc_cnt == 0 or unl_cnt == 0:
             errors.append(f"Grid missing accumulate ({acc_cnt}) or unload ({unl_cnt}) levels")

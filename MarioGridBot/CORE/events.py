@@ -126,6 +126,12 @@ class ActiveGridBrief:
     open_limits_count: int = 0
     target_limits_count: int = 0
     peels_count: int = 0
+    pos_capital_usd: float = 0.0
+    open_acc_capital_usd: float = 0.0
+    queued_acc_capital_usd: float = 0.0
+    planned_capital_usd: float = 0.0
+    avg_peel_usd: float = 0.0
+    avg_peel_pct: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

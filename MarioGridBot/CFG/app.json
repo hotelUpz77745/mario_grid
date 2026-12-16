@@ -193,6 +193,7 @@
                     "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
                 }
             },
+            "_desc_symbols": "Пул из 20 ликвидных $5 minNotional монет: 11 ядра Tier-1 (ETHUSDT, LINKUSDT, BCHUSDT с $20 minNotional удалены до роста мин. номинала на $50+ под крупный депозит) + 9 каузальных $5 Tier-2 (без $20 LTCUSDT/ETCUSDT)",
             "symbols": [
                 "ADAUSDT",
                 "SOLUSDT",
@@ -203,11 +204,17 @@
                 "SUIUSDT",
                 "UNIUSDT",
                 "XRPUSDT",
-                "BCHUSDT",
                 "BNBUSDT",
-                "ETHUSDT",
-                "LINKUSDT",
-                "XLMUSDT"
+                "XLMUSDT",
+                "1000PEPEUSDT",
+                "ENAUSDT",
+                "WLDUSDT",
+                "NEARUSDT",
+                "ARBUSDT",
+                "DOTUSDT",
+                "FILUSDT",
+                "AAVEUSDT",
+                "ONDOUSDT"
             ]
         },
         "markov_grid_tier2": {
@@ -263,25 +270,17 @@
                     "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
                 }
             },
+            "_desc_symbols": "Оставшиеся 9 монет Tier-2 без пересечений с 20-монетным пулом markov_grid_main (1000PEPE/ENA/WLD/NEAR/ARB/DOT/FIL/AAVE/ONDO перенесены в основной $5-пул)",
             "symbols": [
-                "NEARUSDT",
                 "LTCUSDT",
                 "TAOUSDT",
                 "QNTUSDT",
-                "1000PEPEUSDT",
-                "AAVEUSDT",
-                "ENAUSDT",
-                "ONDOUSDT",
-                "DOTUSDT",
                 "ALGOUSDT",
                 "ICPUSDT",
-                "WLDUSDT",
                 "ETCUSDT",
-                "ARBUSDT",
                 "JUPUSDT",
                 "ATOMUSDT",
-                "INJUSDT",
-                "FILUSDT"
+                "INJUSDT"
             ]
         }
     }

@@ -12,6 +12,11 @@ from MarioGridBot.CORE.GRID.grid_builder import (
     compute_atr_span_ratios,
     compute_interval_counts,
 )
+from MarioGridBot.CORE.GRID.tail_merger import (
+    build_levels_and_intervals,
+    generate_candidate_steps,
+    merge_outward_intervals,
+)
 from MarioGridBot.CORE.models import GridLevelState, GridPositionState, PositionLifecycleState
 from MarioGridBot.CORE.spec_manager import SpecManager
 
@@ -32,6 +37,7 @@ class RebuildPlan:
     cur_grid_index: int = 0
     single_level_qty: float = 0.0
     levels: List[GridLevelState] = field(default_factory=list)
+    interval_qtys: List[float] = field(default_factory=list)
 
 
 class GridRangeRebuilder:
@@ -67,23 +73,6 @@ class GridRangeRebuilder:
             return False
         return (int(now_ts_ms) - int(ref_ts)) >= (self.grid_cfg.rebuild_interval_days * MS_PER_DAY)
 
-    def _fit_unload_qty(
-        self, sym: str, pos_qty: float, unload_prices: List[float], max_n_unload: int
-    ) -> Optional[Tuple[int, float]]:
-        """Подбирает число уровней разгрузки (от max_n_unload вниз до 1), чтобы unit_qty проходил minNotional и minQty."""
-        spec = self.spec_manager.get_spec(sym)
-        req_notional = (spec.min_notional_usd * (1.0 + self.min_notional_safety_ratio)) if spec else 0.0
-        min_qty = spec.min_qty if spec else self.qty_zero_epsilon
-        min_px = min(unload_prices) if unload_prices else 0.0
-        if min_px <= 0.0:
-            return None
-
-        for n_u in range(max(1, max_n_unload), 0, -1):
-            uq = self.spec_manager.round_qty(sym, pos_qty / float(n_u))
-            if uq >= min_qty and (uq * min_px) >= req_notional:
-                return n_u, uq
-        return None
-
     def _build_levels_with_risk_cap(
         self,
         state: GridPositionState,
@@ -91,18 +80,20 @@ class GridRangeRebuilder:
         cur_idx: int,
         sl_price: float,
         current_price: float,
-    ) -> Optional[Tuple[List[GridLevelState], float]]:
+    ) -> Optional[Tuple[List[GridLevelState], List[float], float]]:
         """
-        Собирает уровни сетки для `prices` и ползунка `cur_idx`:
-        - 100% остатка `state.position_qty` распределяется по уровням разгрузки (последний край забирает остаток округления);
-        - уровни закупки получают симметричный `unit_qty`, но строго в рамках `allocated_notional_usd` и `initial_sl_risk_usd` (+tolerance).
+        Собирает уровни ребилда с Tail Merging на глубоком разгрузочном хвосте и точными рёберными квантами:
+        - 100% остатка `state.position_qty` распределяется в UNLOAD-зону без дрейфа (финальный край сохраняется);
+        - остаточный бюджет `rem_notional` считается от себестоимости открытой позы (`avg_entry_price`), а не от текущей прибыли/просадки;
+        - новые закупки строго ограничены исходным бюджетом и стоп-риском (+`rebuild_risk_tolerance_ratio`).
         """
         sym = state.symbol
         side = state.side
-        pos_qty = float(state.position_qty)
+        pos_qty = self.spec_manager.round_qty(sym, float(state.position_qty))
         spec = self.spec_manager.get_spec(sym)
         req_notional = (spec.min_notional_usd * (1.0 + self.min_notional_safety_ratio)) if spec else 0.0
-        min_qty = spec.min_qty if spec else self.qty_zero_epsilon
+        min_qty = float(spec.min_qty) if spec else self.qty_zero_epsilon
+        step_sz = float(spec.step_size) if spec else self.qty_zero_epsilon
 
         unload_idxs = (
             [i for i in range(cur_idx + 1, len(prices))]
@@ -114,102 +105,85 @@ class GridRangeRebuilder:
             if side == "LONG"
             else [i for i in range(cur_idx + 1, len(prices))]
         )
-        if not unload_idxs:
+        if not unload_idxs or not acc_idxs or pos_qty < min_qty:
             return None
 
-        fit = self._fit_unload_qty(sym, pos_qty, [prices[i] for i in unload_idxs], len(unload_idxs))
-        if fit is None:
+        unload_prices_out = [prices[i] for i in unload_idxs]
+        near_unl_px = unload_prices_out[0]
+        max_afford = max(1, int((pos_qty * near_unl_px) // max(req_notional, 1e-9)))
+        n_u_base = max(1, min(len(unload_prices_out), max_afford))
+
+        # Подбираем шаблонный unit_qty <= pos_qty / n_u_base (чтобы последний край получил >= 0 без перерасхода)
+        raw_step_q = self.spec_manager.round_qty(sym, pos_qty / float(n_u_base))
+        if raw_step_q * float(n_u_base) > pos_qty + 1e-12 and raw_step_q > step_sz:
+            raw_step_q = self.spec_manager.round_qty(sym, raw_step_q - step_sz)
+        unit_qty = max(min_qty, raw_step_q)
+
+        raw_out_qtys: List[float] = []
+        assigned = 0.0
+        for px_k in unload_prices_out:
+            rem_left = self.spec_manager.round_qty(sym, max(0.0, pos_qty - assigned))
+            if rem_left < min_qty:
+                break
+            if len(raw_out_qtys) < len(unload_prices_out) - 1 and (rem_left - unit_qty) >= min_qty:
+                raw_out_qtys.append(unit_qty)
+                assigned = round(assigned + unit_qty, 10)
+            else:
+                raw_out_qtys.append(rem_left)
+                assigned = pos_qty
+                break
+
+        # Если позиция распределилась не до самого TP-края, растягиваем её от якоря с остатком на дальнем TP
+        used_prices = unload_prices_out[: len(raw_out_qtys)]
+        if len(raw_out_qtys) < len(unload_prices_out) and len(raw_out_qtys) >= 1:
+            used_prices = unload_prices_out[: len(raw_out_qtys) - 1] + [unload_prices_out[-1]]
+
+        unl_merged = merge_outward_intervals(
+            sym, used_prices, raw_out_qtys, req_notional, min_qty, self.spec_manager, fallback_nearest_valid=True
+        )
+        if not unl_merged:
             return None
-        n_u_eff, unit_qty = fit
 
-        # Если уровней разгрузки больше, чем помещается по minNotional — берём ближайшие `n_u_eff` уровней до края
-        if n_u_eff < len(unload_idxs):
-            # Равномерно прореживаем разгрузочную зону, сохраняя финальный край разгрузки
-            picked = [
-                unload_idxs[int(round(k * (len(unload_idxs) - 1) / max(1, n_u_eff - 1)))]
-                for k in range(n_u_eff)
-            ]
-            # Удаляем возможные дубликаты индексов, сохраняя порядок от якоря к краю
-            active_unload = list(dict.fromkeys(picked))
-            n_u_eff = len(active_unload)
-            unit_qty = self.spec_manager.round_qty(sym, pos_qty / float(n_u_eff))
-        else:
-            active_unload = unload_idxs
-
-        # Расчёт лимита бюджета и стоп-риска на новые закупочные уровни (жёсткий риск-менеджмент + люфт <= 2%)
+        # Edge 2 fix: считаем использованный бюджет по себестоимости позиции, а не по текущей цене
         tol = 1.0 + self.grid_cfg.rebuild_risk_tolerance_ratio
-        base_budget = state.allocated_notional_usd if state.allocated_notional_usd is not None else (pos_qty * current_price)
-        rem_notional = max(0.0, (base_budget * tol) - (pos_qty * current_price))
+        ep = float(state.avg_entry_price or state.entry_price or current_price)
+        base_budget = state.allocated_notional_usd if state.allocated_notional_usd is not None else (pos_qty * ep)
+        rem_notional = max(0.0, (base_budget * tol) - (pos_qty * ep))
 
-        ep = state.avg_entry_price if state.avg_entry_price is not None else current_price
         cur_pos_risk = max(0.0, ((ep - sl_price) if side == "LONG" else (sl_price - ep)) * pos_qty)
         rem_sl_risk: Optional[float] = None
         if state.initial_sl_risk_usd is not None and state.initial_sl_risk_usd > 0.0:
             rem_sl_risk = max(0.0, (state.initial_sl_risk_usd * tol) - cur_pos_risk)
 
-        active_acc: List[int] = []
+        acc_prices_raw = [prices[i] for i in acc_idxs]
+        acc_candidates = (
+            merge_outward_intervals(
+                sym, acc_prices_raw, [unit_qty] * len(acc_prices_raw), req_notional, min_qty, self.spec_manager
+            )
+            or []
+        )
+
+        acc_kept: List[Tuple[float, float]] = []
         used_acc_notional = 0.0
         used_acc_risk = 0.0
-        for idx in acc_idxs:
-            px = prices[idx]
-            lvl_notional = unit_qty * px
-            if unit_qty < min_qty or lvl_notional < req_notional:
+        for px, aq in acc_candidates:
+            lvl_notional = aq * px
+            if aq < min_qty or lvl_notional < req_notional:
                 continue
-            lvl_risk = max(0.0, ((px - sl_price) if side == "LONG" else (sl_price - px)) * unit_qty)
+            lvl_risk = max(0.0, ((px - sl_price) if side == "LONG" else (sl_price - px)) * aq)
             if used_acc_notional + lvl_notional > rem_notional:
                 break
             if rem_sl_risk is not None and (used_acc_risk + lvl_risk) > rem_sl_risk:
                 break
-            active_acc.append(idx)
+            acc_kept.append((px, aq))
             used_acc_notional += lvl_notional
             used_acc_risk += lvl_risk
 
-        # Собираем итоговый отсортированный список уровней: активные ACC + ANCHOR + активные UNLOAD
-        selected_prices = sorted(set([prices[cur_idx]] + [prices[i] for i in active_acc] + [prices[i] for i in active_unload]))
-        new_cur_idx = selected_prices.index(prices[cur_idx])
-
-        # Распределяем ровно pos_qty по разгрузочным уровням (крайний забирает остаток округления)
-        unload_pos_list = (
-            [i for i in range(new_cur_idx + 1, len(selected_prices))]
-            if side == "LONG"
-            else [i for i in range(new_cur_idx - 1, -1, -1)]
-        )
-        if not unload_pos_list:
+        assembled = build_levels_and_intervals(side, prices[cur_idx], acc_kept, unl_merged, unit_qty)
+        if assembled is None:
             return None
-        n_total_eff = max(1, len(selected_prices) - 1)
-        share = 1.0 / float(n_total_eff)
-
-        unload_qtys: dict[int, float] = {}
-        assigned = 0.0
-        for pos_k, idx in enumerate(unload_pos_list):
-            if pos_k == len(unload_pos_list) - 1:
-                q_last = self.spec_manager.round_qty(sym, max(0.0, round(pos_qty - assigned, 10)))
-                unload_qtys[idx] = q_last if q_last > 0.0 else unit_qty
-            else:
-                unload_qtys[idx] = unit_qty
-                assigned += unit_qty
-
-        levels: List[GridLevelState] = []
-        for idx, px in enumerate(selected_prices):
-            if idx == new_cur_idx:
-                levels.append(
-                    GridLevelState(
-                        index=idx, price=px, role="ANCHOR", order_side=None,
-                        base_qty=unit_qty, order_qty=0.0, volume_share_ratio=share, status="IDLE",
-                    )
-                )
-            else:
-                is_acc = (idx < new_cur_idx) if side == "LONG" else (idx > new_cur_idx)
-                role = "ACCUMULATE" if is_acc else "UNLOAD"
-                o_side = ("BUY" if is_acc else "SELL") if side == "LONG" else ("SELL" if is_acc else "BUY")
-                q = unit_qty if is_acc else unload_qtys[idx]
-                levels.append(
-                    GridLevelState(
-                        index=idx, price=px, role=role, order_side=o_side,
-                        base_qty=unit_qty, order_qty=q, volume_share_ratio=share, status="IDLE",
-                    )
-                )
-        return levels, unit_qty
+        levels, interval_qtys, _ = assembled
+        return levels, interval_qtys, unit_qty
 
     def plan_rebuild(
         self,
@@ -249,30 +223,38 @@ class GridRangeRebuilder:
         if eff_sl_ratio <= 1e-4:
             return RebuildPlan("CLOSE_SL", "effective SL distance collapsed to 0", stop_loss_price=sl_px)
 
-        n_acc, n_unl = compute_interval_counts(
-            eff_sl_ratio, tp_ratio, self.grid_cfg.target_step_ratio, self.grid_cfg.max_total_intervals, self.grid_cfg.sl_gap_steps
-        )
-        ladder = build_atr_price_ladder(
-            sym, side, cur_px, eff_sl_ratio, tp_ratio, n_acc, n_unl, self.grid_cfg.sl_gap_steps, self.spec_manager  # type: ignore[arg-type]
-        )
-        if ladder is None:
-            return RebuildPlan("SKIP", "ladder_build_failed")
-        prices, anchor_idx, built_sl = ladder
-        built = self._build_levels_with_risk_cap(state, prices, anchor_idx, built_sl, cur_px)
+        built: Optional[Tuple[List[GridLevelState], List[float], float]] = None
+        used_sl = sl_px
+        for step_r in generate_candidate_steps(self.grid_cfg.min_step_ratio, self.grid_cfg.max_step_ratio):
+            n_acc, n_unl = compute_interval_counts(
+                eff_sl_ratio, tp_ratio, step_r, self.grid_cfg.max_total_intervals, self.grid_cfg.sl_gap_steps
+            )
+            ladder = build_atr_price_ladder(
+                sym, side, cur_px, eff_sl_ratio, tp_ratio, n_acc, n_unl, self.grid_cfg.sl_gap_steps, self.spec_manager  # type: ignore[arg-type]
+            )
+            if ladder is None:
+                continue
+            prices, anchor_idx, built_sl = ladder
+            cand = self._build_levels_with_risk_cap(state, prices, anchor_idx, built_sl, cur_px)
+            if cand is not None:
+                built = cand
+                used_sl = built_sl
+                break
         if built is None:
             return RebuildPlan("SKIP", "position_below_min_notional")
-        levels, uq = built
+        levels, interval_qtys, uq = built
         new_cur = next(l.index for l in levels if l.role == "ANCHOR")
         return RebuildPlan(
             action="REBUILD",
-            reason=f"cur_px ATR rebuild (atr={cur_atr:.6g}, lvls={len(levels)}, sl={built_sl})",
+            reason=f"cur_px ATR rebuild (atr={cur_atr:.6g}, lvls={len(levels)}, sl={used_sl})",
             lower_price=levels[0].price,
             upper_price=levels[-1].price,
-            stop_loss_price=built_sl,
+            stop_loss_price=used_sl,
             anchor_index=new_cur,
             cur_grid_index=new_cur,
             single_level_qty=uq,
             levels=levels,
+            interval_qtys=interval_qtys,
         )
 
     def _plan_from_entry_price(
@@ -299,40 +281,45 @@ class GridRangeRebuilder:
         eff_sl_ratio = abs(origin_px - sl_px) / origin_px
         if eff_sl_ratio <= 1e-4:
             return RebuildPlan("SKIP", "entry_sl_ratio_too_small")
-        n_acc, n_unl = compute_interval_counts(
-            eff_sl_ratio, tp_ratio, self.grid_cfg.target_step_ratio, self.grid_cfg.max_total_intervals, self.grid_cfg.sl_gap_steps
-        )
-        ladder = build_atr_price_ladder(
-            sym, side, origin_px, eff_sl_ratio, tp_ratio, n_acc, n_unl, self.grid_cfg.sl_gap_steps, self.spec_manager  # type: ignore[arg-type]
-        )
-        if ladder is None:
-            return RebuildPlan("SKIP", "ladder_build_failed")
-        prices, _, built_sl = ladder
-
-        # Фиксируем якорь строго в текущей цене (0 случайно-маркетабельных лимиток при ребилде)
         cur_rounded = self.spec_manager.round_price(sym, cur_px)
-        below = [p for p in prices if p < cur_rounded]
-        above = [p for p in prices if p > cur_rounded]
-        if side == "LONG" and not above:
-            return RebuildPlan("CLOSE_TP", f"cur_px={cur_px} reached rebuilt entry TP={tp_px}", stop_loss_price=built_sl)
-        if side == "SHORT" and not below:
-            return RebuildPlan("CLOSE_TP", f"cur_px={cur_px} reached rebuilt entry TP={tp_px}", stop_loss_price=built_sl)
-        anchored_prices = below + [cur_rounded] + above
-        nearest = len(below)
-
-        built = self._build_levels_with_risk_cap(state, anchored_prices, nearest, built_sl, cur_px)
+        built: Optional[Tuple[List[GridLevelState], List[float], float]] = None
+        used_sl = sl_px
+        for step_r in generate_candidate_steps(self.grid_cfg.min_step_ratio, self.grid_cfg.max_step_ratio):
+            n_acc, n_unl = compute_interval_counts(
+                eff_sl_ratio, tp_ratio, step_r, self.grid_cfg.max_total_intervals, self.grid_cfg.sl_gap_steps
+            )
+            ladder = build_atr_price_ladder(
+                sym, side, origin_px, eff_sl_ratio, tp_ratio, n_acc, n_unl, self.grid_cfg.sl_gap_steps, self.spec_manager  # type: ignore[arg-type]
+            )
+            if ladder is None:
+                continue
+            prices, _, built_sl = ladder
+            below = [p for p in prices if p < cur_rounded]
+            above = [p for p in prices if p > cur_rounded]
+            if side == "LONG" and not above:
+                return RebuildPlan("CLOSE_TP", f"cur_px={cur_px} reached rebuilt entry TP={tp_px}", stop_loss_price=built_sl)
+            if side == "SHORT" and not below:
+                return RebuildPlan("CLOSE_TP", f"cur_px={cur_px} reached rebuilt entry TP={tp_px}", stop_loss_price=built_sl)
+            anchored_prices = below + [cur_rounded] + above
+            nearest = len(below)
+            cand = self._build_levels_with_risk_cap(state, anchored_prices, nearest, built_sl, cur_px)
+            if cand is not None:
+                built = cand
+                used_sl = built_sl
+                break
         if built is None:
             return RebuildPlan("SKIP", "position_below_min_notional")
-        levels, uq = built
+        levels, interval_qtys, uq = built
         new_cur = next(l.index for l in levels if l.role == "ANCHOR")
         return RebuildPlan(
             action="REBUILD",
-            reason=f"entry_px ATR rebuild (atr={cur_atr:.6g}, lvls={len(levels)}, sl={built_sl})",
+            reason=f"entry_px ATR rebuild (atr={cur_atr:.6g}, lvls={len(levels)}, sl={used_sl})",
             lower_price=levels[0].price,
             upper_price=levels[-1].price,
-            stop_loss_price=built_sl,
+            stop_loss_price=used_sl,
             anchor_index=new_cur,
             cur_grid_index=new_cur,
             single_level_qty=uq,
             levels=levels,
+            interval_qtys=interval_qtys,
         )

@@ -401,7 +401,7 @@ class TestBacktestIntegrityAndParity(unittest.IsolatedAsyncioTestCase):
         repo = ReadOnlyTradeRepository(ds["trades_dirs"])
         cov = repo.audit_coverage(symbols, "2026-06-08", "2026-12-08")
         self.assertEqual(cov["missing_count"], 0)
-        self.assertEqual(cov["found_total"], 184 * 14)
+        self.assertEqual(cov["found_total"], 184 * len(symbols))
 
         day_batch = load_day_ticks_polars(repo, ["SOLUSDT", "AVAXUSDT"], "2026-06-08", max_workers=2)
         self.assertGreater(len(day_batch.ts_ms), 100_000)

@@ -181,12 +181,25 @@ class BacktestSimBroker:
         )
         return exec_qty, ord_ev, pos_ev
 
+    def _live_pos_event(self, base_ev: PositionUpdateEvent) -> PositionUpdateEvent:
+        info = self._positions.get((base_ev.symbol, base_ev.side))
+        qty = float(info["qty"]) if info is not None and float(info.get("qty", 0.0)) > self.cfg.qty_zero_epsilon else 0.0
+        ep = float(info["entry_price"]) if info is not None and qty > 0.0 else 0.0
+        return PositionUpdateEvent(
+            symbol=base_ev.symbol,
+            side=base_ev.side,
+            position_amt=qty if base_ev.side == "LONG" else -qty,
+            entry_price=ep,
+            event_time_ms=base_ev.event_time_ms,
+        )
+
     async def flush_pending_events(self) -> int:
         delivered = 0
         while self._pending_events:
             ord_ev, pos_ev = self._pending_events.popleft()
+            live_pos_ev = self._live_pos_event(pos_ev)
             if self.on_position_update is not None:
-                await self.on_position_update(pos_ev)
+                await self.on_position_update(live_pos_ev)
             if self.on_order_update is not None:
                 await self.on_order_update(ord_ev)
             delivered += 1
@@ -387,57 +400,54 @@ class BacktestSimBroker:
         return [dict(o) for book in self._orders_by_sym.values() for o in book.values()]
 
     async def process_tick_for_symbol(self, symbol: str, price: float, ts_ms: int) -> int:
-        """Проверяет и исполняет пересечённые LIMIT-ордера на тике строго по порядку книги."""
+        """Проверяет и исполняет пересечённые LIMIT-ордера каскадом с пересканированием книги и живой позицией."""
         self.sim_now_ms = int(ts_ms)
-        self.last_prices[symbol] = float(price)
-        book = self._orders_by_sym.get(symbol)
-        if not book:
-            return 0
-
-        buy_hits: List[Tuple[float, int]] = []
-        sell_hits: List[Tuple[float, int]] = []
-        for oid, o in book.items():
-            opx = float(o["price"])
-            oside: OrderSideType = o["side"]
-            if self._is_crossed(oside, opx, price):
-                if oside == "BUY":
-                    buy_hits.append((opx, oid))
-                else:
-                    sell_hits.append((opx, oid))
-
-        if not buy_hits and not sell_hits:
-            return 0
-        buy_hits.sort(key=lambda x: x[0], reverse=True)
-        sell_hits.sort(key=lambda x: x[0])
+        px = float(price)
+        self.last_prices[symbol] = px
+        await self.flush_pending_events()
 
         fills = 0
-        for oid in [x[1] for x in buy_hits] + [x[1] for x in sell_hits]:
-            o = book.get(oid)
+        for _ in range(128):
+            book = self._orders_by_sym.get(symbol)
+            if not book:
+                break
+            buy_hits: List[Tuple[float, int]] = []
+            sell_hits: List[Tuple[float, int]] = []
+            for oid, o in book.items():
+                opx = float(o["price"])
+                oside: OrderSideType = o["side"]
+                if self._is_crossed(oside, opx, px):
+                    if oside == "BUY":
+                        buy_hits.append((opx, oid))
+                    else:
+                        sell_hits.append((opx, oid))
+            if not buy_hits and not sell_hits:
+                break
+            if buy_hits:
+                buy_hits.sort(key=lambda x: x[0], reverse=True)
+                oid = buy_hits[0][1]
+            else:
+                sell_hits.sort(key=lambda x: x[0])
+                oid = sell_hits[0][1]
+            o = book.pop(oid, None)
             if o is None:
                 continue
-            book.pop(oid, None)
             applied = self._apply_fill(
-                order_id=oid,
-                client_order_id=o["clientOrderId"],
-                symbol=symbol,
-                order_side=o["side"],
-                position_side=o["positionSide"],
-                order_type="LIMIT",
-                order_price=float(o["price"]),
-                fill_price=float(o["price"]),
-                qty=float(o["origQty"]),
-                fee_rate=self.cfg.maker_fee_rate,
-                now_ms=ts_ms,
+                order_id=oid, client_order_id=o["clientOrderId"], symbol=symbol,
+                order_side=o["side"], position_side=o["positionSide"], order_type="LIMIT",
+                order_price=float(o["price"]), fill_price=float(o["price"]), qty=float(o["origQty"]),
+                fee_rate=self.cfg.maker_fee_rate, now_ms=ts_ms,
             )
             if applied is None:
                 continue
             fills += 1
             _, ord_ev, pos_ev = applied
+            live_pos_ev = self._live_pos_event(pos_ev)
             if self.on_position_update is not None:
-                await self.on_position_update(pos_ev)
+                await self.on_position_update(live_pos_ev)
             if self.on_order_update is not None:
                 await self.on_order_update(ord_ev)
-        await self.flush_pending_events()
+            await self.flush_pending_events()
         return fills
 
     # -------------------- IncomeCollectorPort --------------------

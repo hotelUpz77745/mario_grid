@@ -167,12 +167,16 @@ class GridPositionState:
     cur_grid_index: Optional[int] = None
     single_level_qty: Optional[float] = None
     levels: List[GridLevelState] = field(default_factory=list)
+    interval_qtys: List[float] = field(default_factory=list)
     last_rebuild_ts_ms: Optional[int] = None
     rebuilds_count: int = 0
 
     # Оперативные счётчики текущего цикла
     grid_fills_count: int = 0
     peels_count: int = 0
+    peel_realized_net_usd: float = 0.0
+    peel_move_pct_sum: float = 0.0
+    entry_fee_usd: float = 0.0
     realized_grid_pnl_usd: float = 0.0
     accrued_fees_usd: float = 0.0
     exit_reason: Optional[ExitReasonType] = None
@@ -216,9 +220,47 @@ class GridPositionState:
             return "BUY" if role == "ACCUMULATE" else "SELL"
         return "SELL" if role == "ACCUMULATE" else "BUY"
 
+    def interval_qty_for_level(self, idx: int) -> float:
+        """Возвращает инвариантный квант объёма ребра, срабатывающего на уровне idx относительно ползунка."""
+        if self.cur_grid_index is not None and len(self.interval_qtys) == max(0, len(self.levels) - 1):
+            edge_idx = idx if idx < self.cur_grid_index else (idx - 1)
+            if 0 <= edge_idx < len(self.interval_qtys):
+                return float(self.interval_qtys[edge_idx])
+        if 0 <= idx < len(self.levels):
+            lvl = self.levels[idx]
+            q = float(lvl.order_qty if lvl.order_qty > 0.0 else lvl.base_qty)
+            if q > 0.0:
+                return q
+        return float(self.single_level_qty or 0.0)
+
     def realized_grid_net_pnl_usd(self) -> float:
-        """Накопленный сеткой реализованный PnL (нетто за вычетом уже учтённых комиссий активного цикла)."""
+        """Накопленный сеткой реализованный PnL (строго пинг-понг и комиссии сетки, без entry_fee_usd)."""
         return float(self.realized_grid_pnl_usd) - float(self.accrued_fees_usd)
+
+    def avg_peel_usd(self) -> float:
+        return (self.peel_realized_net_usd / self.peels_count) if self.peels_count > 0 else 0.0
+
+    def avg_peel_pct(self) -> float:
+        return (self.peel_move_pct_sum / self.peels_count) if self.peels_count > 0 else 0.0
+
+    def compute_capital_breakdown(self, current_price: Optional[float]) -> Tuple[float, float, float]:
+        """Возвращает (в_позе_$, в_открытых_ордерах_добора_$, в_очереди_добора_$)."""
+        ref_px = float(current_price) if (current_price is not None and current_price > 0.0) else float(self.avg_entry_price or self.entry_price or 0.0)
+        pos_usd = max(0.0, float(self.position_qty) * ref_px) if (self.in_position and ref_px > 0.0) else 0.0
+        open_acc_usd = 0.0
+        queued_acc_usd = 0.0
+        if self.cur_grid_index is not None:
+            for lvl in self.levels:
+                if self.expected_role_for_index(lvl.index) != "ACCUMULATE":
+                    continue
+                q = float(lvl.order_qty if lvl.status == "OPEN" and lvl.order_qty > 0.0 else self.interval_qty_for_level(lvl.index))
+                if q <= 0.0:
+                    continue
+                if lvl.status == "OPEN":
+                    open_acc_usd += lvl.price * q
+                else:
+                    queued_acc_usd += lvl.price * q
+        return pos_usd, open_acc_usd, queued_acc_usd
 
     def record_level_fill(
         self,
@@ -230,7 +272,11 @@ class GridPositionState:
         fee_asset: str = "",
         fee_amount: float = 0.0,
     ) -> None:
-        """Фиксирует полное исполнение уровня сетки, продвигает ползунок и инкрементирует пиллинг при разгрузке."""
+        """Фиксирует полное исполнение уровня сетки, продвигает ползунок и обновляет чек пиллинга."""
+        prev_px = 0.0
+        if self.cur_grid_index is not None and 0 <= self.cur_grid_index < len(self.levels):
+            prev_px = float(self.levels[self.cur_grid_index].price)
+        fee_usdt = abs(float(fee_amount)) if fee_asset in ("USDT", "BUSD", "USDC", "") else 0.0
         level.status = "FILLED"
         level.order_id = None
         level.filled_qty = float(exec_qty)
@@ -238,11 +284,13 @@ class GridPositionState:
         level.fills_count += 1
         self.cur_grid_index = level.index
         self.grid_fills_count += 1
+        self.realized_grid_pnl_usd += float(realized_pnl_usd)
+        self.accrued_fees_usd += fee_usdt
         if is_unload:
             self.peels_count += 1
-        self.realized_grid_pnl_usd += float(realized_pnl_usd)
-        if fee_asset in ("USDT", "BUSD", "USDC", ""):
-            self.accrued_fees_usd += abs(float(fee_amount))
+            self.peel_realized_net_usd += float(realized_pnl_usd) - fee_usdt
+            if prev_px > 0.0 and fill_px > 0.0:
+                self.peel_move_pct_sum += abs(float(fill_px) - prev_px) / prev_px * 100.0
 
     def unrealized_pnl_usd(self, current_price: Optional[float]) -> float:
         """Текущий плавающий PnL остаточной позиции при цене current_price."""
@@ -269,7 +317,7 @@ class GridPositionState:
             for lvl in self.levels:
                 if self.expected_role_for_index(lvl.index) != "ACCUMULATE":
                     continue
-                q = lvl.order_qty if lvl.order_qty > 0.0 else lvl.base_qty
+                q = self.interval_qty_for_level(lvl.index)
                 if q <= 0.0:
                     continue
                 dist = (lvl.price - sl) if self.side == "LONG" else (sl - lvl.price)
@@ -295,6 +343,7 @@ class GridPositionState:
         levels: List[GridLevelState],
         entry_fee_usd: float,
         opened_ts_ms: int,
+        interval_qtys: Optional[List[float]] = None,
     ) -> None:
         """Атомарно заполняет состояние открытой ATR-сетки после исполнения рыночного входа."""
         self.lifecycle = PositionLifecycleState.PLACING_GRID
@@ -316,9 +365,10 @@ class GridPositionState:
         self.cur_grid_index = anchor_index
         self.single_level_qty = single_level_qty
         self.levels = list(levels)
+        self.interval_qtys = [float(q) for q in interval_qtys] if interval_qtys is not None else []
         self.last_rebuild_ts_ms = opened_ts_ms
         self.rebuilds_count = 0
-        self.accrued_fees_usd += entry_fee_usd
+        self.entry_fee_usd += float(entry_fee_usd)
 
     def apply_rebuilt_grid(
         self,
@@ -332,6 +382,7 @@ class GridPositionState:
         levels: List[GridLevelState],
         current_atr: float,
         rebuild_ts_ms: int,
+        interval_qtys: Optional[List[float]] = None,
     ) -> None:
         """Атомарно обновляет геометрию и уровни активной сетки при плановом пересчёте ATR."""
         self.lower_price = lower_price
@@ -341,6 +392,7 @@ class GridPositionState:
         self.cur_grid_index = cur_grid_index
         self.single_level_qty = single_level_qty
         self.levels = list(levels)
+        self.interval_qtys = [float(q) for q in interval_qtys] if interval_qtys is not None else []
         self.entry_atr = current_atr
         self.last_rebuild_ts_ms = rebuild_ts_ms
         self.rebuilds_count += 1
@@ -369,10 +421,14 @@ class GridPositionState:
         self.cur_grid_index = None
         self.single_level_qty = None
         self.levels = []
+        self.interval_qtys = []
         self.last_rebuild_ts_ms = None
         self.rebuilds_count = 0
         self.grid_fills_count = 0
         self.peels_count = 0
+        self.peel_realized_net_usd = 0.0
+        self.peel_move_pct_sum = 0.0
+        self.entry_fee_usd = 0.0
         self.realized_grid_pnl_usd = 0.0
         self.accrued_fees_usd = 0.0
         self.exit_reason = None
@@ -405,10 +461,14 @@ class GridPositionState:
             "cur_grid_index": self.cur_grid_index,
             "single_level_qty": self.single_level_qty,
             "levels": [lvl.to_dict() for lvl in self.levels],
+            "interval_qtys": [round(float(q), 8) for q in self.interval_qtys],
             "last_rebuild_ts_ms": self.last_rebuild_ts_ms,
             "rebuilds_count": int(self.rebuilds_count),
             "grid_fills_count": int(self.grid_fills_count),
             "peels_count": int(self.peels_count),
+            "peel_realized_net_usd": round(float(self.peel_realized_net_usd), 6),
+            "peel_move_pct_sum": round(float(self.peel_move_pct_sum), 6),
+            "entry_fee_usd": round(float(self.entry_fee_usd), 6),
             "realized_grid_pnl_usd": round(float(self.realized_grid_pnl_usd), 6),
             "accrued_fees_usd": round(float(self.accrued_fees_usd), 6),
             "exit_reason": self.exit_reason,
@@ -451,12 +511,16 @@ class GridPositionState:
                 float(raw["single_level_qty"]) if raw["single_level_qty"] is not None else None
             ),
             levels=[GridLevelState.from_dict(item) for item in raw["levels"]],
+            interval_qtys=[float(q) for q in raw.get("interval_qtys", [])],
             last_rebuild_ts_ms=(
                 int(raw["last_rebuild_ts_ms"]) if raw.get("last_rebuild_ts_ms") is not None else None
             ),
             rebuilds_count=int(raw.get("rebuilds_count", 0)),
             grid_fills_count=int(raw["grid_fills_count"]),
             peels_count=int(raw.get("peels_count", 0)),
+            peel_realized_net_usd=float(raw.get("peel_realized_net_usd", 0.0)),
+            peel_move_pct_sum=float(raw.get("peel_move_pct_sum", 0.0)),
+            entry_fee_usd=float(raw.get("entry_fee_usd", 0.0)),
             realized_grid_pnl_usd=float(raw["realized_grid_pnl_usd"]),
             accrued_fees_usd=float(raw["accrued_fees_usd"]),
             exit_reason=raw["exit_reason"],
@@ -492,3 +556,5 @@ class CycleRecord:
     initial_sl_risk_usd: float = 0.0
     rebuilds_count: int = 0
     peels_count: int = 0
+    peel_realized_net_usd: float = 0.0
+    peel_move_pct_sum: float = 0.0

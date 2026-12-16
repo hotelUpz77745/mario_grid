@@ -56,6 +56,7 @@ from MarioGridBot.TG.tg_adapter import TelegramAdapter, create_tg_heartbeat_call
 from MarioGridBot.TG.tg_receiver import MarioGridTelegramReceiver
 from MarioGridPaper.BROKER.paper_broker import PaperBrokerConfig, PaperGridBroker
 from MarioGridPaper.STORAGE.paper_broker_store import PaperBrokerStore
+from MarioGridPaper.tick_router import PaperTickRouter
 
 
 @dataclass
@@ -121,6 +122,7 @@ class MarioGridPaperRuntime:
         self._warming_up: bool = False
         self._alert_loop: Optional[asyncio.AbstractEventLoop] = None
         self._replay_task: Optional[asyncio.Task[Any]] = None
+        self.tick_router = PaperTickRouter(self.slots, watchdog=self.watchdog)
 
     def _on_domain_event(self, event: DomainEvent) -> None:
         if self.tg_adapter is None or not self.tg_adapter.token:
@@ -456,15 +458,11 @@ class MarioGridPaperRuntime:
         await refresh_funding_rates(self.public_client, self.slots)
         return total_bars
 
+    def _on_raw_price_tick(self, tick: PriceTick) -> None:
+        self.tick_router.on_raw_tick(tick)
+
     async def on_price_tick(self, tick: PriceTick) -> None:
-        if self.watchdog is not None:
-            self.watchdog.record_price_tick()
-        sym = tick.symbol
-        for slot in self.slots:
-            if sym not in slot.passport.symbols:
-                continue
-            slot.fsm.on_price_tick(sym, tick.price)
-            await slot.broker.on_price_tick(sym, tick.price, tick.event_time_ms)
+        await self.tick_router.on_throttled_tick(tick)
 
     async def on_closed_candle(self, interval: str, candle: Candle) -> None:
         iv = interval.lower().strip()
@@ -522,6 +520,7 @@ class MarioGridPaperRuntime:
         self._warming_up = True
         tasks: List[asyncio.Task[Any]] = []
         sync_task: Optional[asyncio.Task[Any]] = None
+        tick_task: Optional[asyncio.Task[Any]] = None
 
         try:
             if self.tg_receiver is not None and self.tg_receiver.token:
@@ -543,6 +542,7 @@ class MarioGridPaperRuntime:
             for slot in self.slots:
                 slot.fsm.set_trading_enabled(not self.is_paused)
             await replay_today_signals_for_slots(self.slots, self.is_paused, self.catchup_today_signal_on_start)
+            tick_task = asyncio.create_task(self.tick_router.run_worker(lambda: self.is_running), name="mg_paper_tick_worker")
             tasks.extend(
                 [
                     asyncio.create_task(
@@ -550,6 +550,7 @@ class MarioGridPaperRuntime:
                             self.on_price_tick,
                             on_closed_candle=self.on_closed_candle,
                             on_reconnected=self._catchup_closed_candles_on_reconnect,
+                            on_raw_tick=self._on_raw_price_tick,
                         ),
                         name="mg_paper_price_ws",
                     ),
@@ -560,10 +561,12 @@ class MarioGridPaperRuntime:
         finally:
             self._warming_up = False
             self.is_running = False
-            if sync_task is not None and not sync_task.done():
-                sync_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await sync_task
+            self.tick_router.notify()
+            for bg_t in (tick_task, sync_task):
+                if bg_t is not None and not bg_t.done():
+                    bg_t.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await bg_t
             if self.watchdog is not None:
                 await self.watchdog.stop()
             self.price_stream.stop()

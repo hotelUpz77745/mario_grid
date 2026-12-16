@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 from MarioGridBot.CORE.config_loader import GridConfig, SizingConfig
+from MarioGridBot.CORE.GRID.tail_merger import (
+    build_levels_and_intervals,
+    generate_candidate_steps,
+    merge_outward_intervals,
+)
 from MarioGridBot.CORE.models import GridLevelState, SideType
 from MarioGridBot.CORE.spec_manager import SpecManager
 
@@ -30,6 +35,7 @@ class GridBlueprint:
     upper_price: float
     stop_loss_price: float
     levels: List[GridLevelState]
+    interval_qtys: List[float] = field(default_factory=list)
 
 
 def compute_atr_span_ratios(
@@ -241,6 +247,7 @@ class AtrRangeGridBuilder:
         n_unload: int,
         equity_usd: float,
         size_multiplier: float,
+        apply_tail_merge: bool = False,
     ) -> Optional[GridBlueprint]:
         ladder = build_atr_price_ladder(
             symbol=sym,
@@ -278,35 +285,49 @@ class AtrRangeGridBuilder:
         if unit_qty <= 0.0:
             return None
 
-        levels: List[GridLevelState] = []
-        for idx, px in enumerate(prices):
-            if idx == anchor_idx:
-                levels.append(
-                    GridLevelState(
-                        index=idx, price=px, role="ANCHOR", order_side=None,
-                        base_qty=unit_qty, order_qty=0.0, volume_share_ratio=share_per_lvl, status="IDLE",
-                    )
-                )
-            else:
-                is_acc = (idx < anchor_idx) if side == "LONG" else (idx > anchor_idx)
-                role = "ACCUMULATE" if is_acc else "UNLOAD"
-                o_side = ("BUY" if is_acc else "SELL") if side == "LONG" else ("SELL" if is_acc else "BUY")
-                levels.append(
-                    GridLevelState(
-                        index=idx, price=px, role=role, order_side=o_side,
-                        base_qty=unit_qty, order_qty=unit_qty, volume_share_ratio=share_per_lvl, status="IDLE",
-                    )
-                )
+        acc_prices_out = (
+            [prices[i] for i in range(anchor_idx - 1, -1, -1)]
+            if side == "LONG"
+            else [prices[i] for i in range(anchor_idx + 1, len(prices))]
+        )
+        unl_prices_out = (
+            [prices[i] for i in range(anchor_idx + 1, len(prices))]
+            if side == "LONG"
+            else [prices[i] for i in range(anchor_idx - 1, -1, -1)]
+        )
+        acc_qtys_out = [unit_qty] * len(acc_prices_out)
+        unl_qtys_out = [unit_qty] * len(unl_prices_out)
 
-        init_qty = self.spec_manager.round_qty(sym, unit_qty * float(n_unload))
+        spec = self.spec_manager.get_spec(sym)
+        if apply_tail_merge and spec is not None:
+            req_notional = spec.min_notional_usd * (1.0 + self.min_notional_safety_ratio)
+            # Требуем 1x шаг возле рынка; сливаем только дальние хвосты диапазона
+            if (unit_qty * min(acc_prices_out[0], unl_prices_out[0])) < req_notional:
+                return None
+            acc_merged = merge_outward_intervals(
+                sym, acc_prices_out, acc_qtys_out, req_notional, float(spec.min_qty), self.spec_manager
+            )
+            unl_merged = merge_outward_intervals(
+                sym, unl_prices_out, unl_qtys_out, req_notional, float(spec.min_qty), self.spec_manager
+            )
+            if acc_merged is None or unl_merged is None:
+                return None
+        else:
+            acc_merged = list(zip(acc_prices_out, acc_qtys_out))
+            unl_merged = list(zip(unl_prices_out, unl_qtys_out))
+
+        built = build_levels_and_intervals(side, anchor_px, acc_merged, unl_merged, unit_qty)
+        if built is None:
+            return None
+        levels, interval_qtys, new_anchor_idx = built
+        init_qty = self.spec_manager.round_qty(sym, sum(q for _, q in unl_merged))
         if init_qty <= 0.0:
             return None
 
-        # Точный худший убыток до SL при полном заполнении всех уровней закупки
         sl_risk = abs(anchor_px - sl_price) * init_qty
         for lvl in levels:
             if lvl.role == "ACCUMULATE":
-                sl_risk += abs(lvl.price - sl_price) * lvl.base_qty
+                sl_risk += abs(lvl.price - sl_price) * lvl.order_qty
 
         return GridBlueprint(
             symbol=sym,
@@ -319,12 +340,32 @@ class AtrRangeGridBuilder:
             initial_sl_risk_usd=max(0.0, sl_risk),
             initial_entry_qty=init_qty,
             single_level_qty=unit_qty,
-            anchor_index=anchor_idx,
-            lower_price=prices[0],
-            upper_price=prices[-1],
+            anchor_index=new_anchor_idx,
+            lower_price=levels[0].price,
+            upper_price=levels[-1].price,
             stop_loss_price=sl_price,
             levels=levels,
+            interval_qtys=interval_qtys,
         )
+
+    def _is_valid_bp(self, sym: str, bp: Optional[GridBlueprint]) -> bool:
+        if bp is None:
+            return False
+        spec = self.spec_manager.get_spec(sym)
+        if spec is None:
+            return True
+        req_notional = spec.min_notional_usd * (1.0 + self.min_notional_safety_ratio)
+        if bp.single_level_qty < spec.min_qty or not self.spec_manager.check_min_notional(
+            sym, bp.initial_entry_qty, bp.entry_price, safety_ratio=self.min_notional_safety_ratio
+        ):
+            return False
+        for lvl in bp.levels:
+            if lvl.role == "ANCHOR":
+                continue
+            q = lvl.order_qty if lvl.order_qty > 0.0 else lvl.base_qty
+            if q < spec.min_qty or (q * lvl.price) < req_notional:
+                return False
+        return True
 
     def build(
         self,
@@ -342,41 +383,51 @@ class AtrRangeGridBuilder:
         if spans is None:
             return None
         sl_ratio, tp_ratio = spans
-        n_acc, n_unload = compute_interval_counts(
-            sl_ratio=sl_ratio,
-            tp_ratio=tp_ratio,
-            target_step_ratio=self.grid_cfg.target_step_ratio,
-            max_total_intervals=self.grid_cfg.max_total_intervals,
-            sl_gap_steps=self.grid_cfg.sl_gap_steps,
-        )
 
+        # 1. Ищем максимально плотный шаг в [min_step_ratio .. max_step_ratio] с Tail Merging в дальнем хвосте
+        for step_r in generate_candidate_steps(self.grid_cfg.min_step_ratio, self.grid_cfg.max_step_ratio):
+            n_acc, n_unl = compute_interval_counts(
+                sl_ratio=sl_ratio, tp_ratio=tp_ratio, target_step_ratio=step_r,
+                max_total_intervals=self.grid_cfg.max_total_intervals, sl_gap_steps=self.grid_cfg.sl_gap_steps,
+            )
+            bp = self._assemble_blueprint(
+                sym, side, entry_price, entry_atr, sl_ratio, tp_ratio, n_acc, n_unl, equity_usd, size_multiplier,
+                apply_tail_merge=True,
+            )
+            if self._is_valid_bp(sym, bp):
+                return bp
+
+        # 2. Мягкое укрупнение при малом бюджете для cap_sl_pct / auto_widen_step (или strict_skip выход)
+        n_acc, n_unload = compute_interval_counts(
+            sl_ratio=sl_ratio, tp_ratio=tp_ratio, target_step_ratio=self.grid_cfg.max_step_ratio,
+            max_total_intervals=self.grid_cfg.max_total_intervals, sl_gap_steps=self.grid_cfg.sl_gap_steps,
+        )
         bp = self._assemble_blueprint(
-            sym, side, entry_price, entry_atr, sl_ratio, tp_ratio, n_acc, n_unload, equity_usd, size_multiplier
+            sym, side, entry_price, entry_atr, sl_ratio, tp_ratio, n_acc, n_unload, equity_usd, size_multiplier,
+            apply_tail_merge=False,
         )
         if self.grid_cfg.atr_cap_mode == "strict_skip":
             return bp
 
-        # Для cap_sl_pct и auto_widen_step: при нехватке minNotional пропорционально укрупняем шаг сетки
-        spec = self.spec_manager.get_spec(sym)
-        if spec is None:
-            return bp
-        req_notional = spec.min_notional_usd * (1.0 + self.min_notional_safety_ratio)
         ratio_unl = tp_ratio / (sl_ratio + tp_ratio)
-        cur_total = n_acc + n_unload
-
+        cur_total = max(2, n_acc + n_unload - 1)
         while cur_total >= 2:
-            if bp is not None:
-                min_lvl_notional = min(lvl.base_qty * lvl.price for lvl in bp.levels if lvl.role != "ANCHOR")
-                if bp.single_level_qty >= spec.min_qty and min_lvl_notional >= req_notional:
-                    return bp
-            cur_total -= 1
-            if cur_total < 2:
-                break
             n_u = max(1, min(cur_total - 1, int(round(cur_total * ratio_unl))))
             n_a = max(1, cur_total - n_u)
-            bp = self._assemble_blueprint(
-                sym, side, entry_price, entry_atr, sl_ratio, tp_ratio, n_a, n_u, equity_usd, size_multiplier
+            cand = self._assemble_blueprint(
+                sym, side, entry_price, entry_atr, sl_ratio, tp_ratio, n_a, n_u, equity_usd, size_multiplier,
+                apply_tail_merge=True,
             )
+            if self._is_valid_bp(sym, cand):
+                return cand
+            cand_raw = self._assemble_blueprint(
+                sym, side, entry_price, entry_atr, sl_ratio, tp_ratio, n_a, n_u, equity_usd, size_multiplier,
+                apply_tail_merge=False,
+            )
+            if self._is_valid_bp(sym, cand_raw):
+                return cand_raw
+            bp = cand_raw if cand_raw is not None else bp
+            cur_total -= 1
         return bp
 
 
