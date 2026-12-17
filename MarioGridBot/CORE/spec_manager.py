@@ -200,11 +200,31 @@ class SpecManager:
         required = spec.min_notional_usd * (1.0 + max(0.0, float(safety_ratio)))
         return (qty * price) >= required
 
-    def check_percent_price(self, symbol: str, order_price: float, ref_price: float) -> bool:
-        """Проверяет фильтр PERCENT_PRICE Binance Futures (не пропускает экстремально далёкие лимитки)."""
+    def check_percent_price(
+        self,
+        symbol: str,
+        order_price: float,
+        ref_price: float,
+        order_side: Optional[str] = None,
+    ) -> bool:
+        """
+        Проверяет фильтр PERCENT_PRICE Binance USD-M Futures с учётом стороны ордера:
+        - для BUY действует верхний предел `price <= ref_price * multiplier_up` (глубокий пассивный BUY снизу разрешён);
+        - для SELL действует нижний предел `price >= ref_price * multiplier_down` (глубокий пассивный SELL сверху разрешён);
+        - если `order_side` не передан, сохраняется симметричная проверка обеих границ.
+        """
         if order_price <= 0.0 or ref_price <= 0.0:
             return True
         spec = self.get_spec(symbol)
+        side_u = str(order_side).upper().strip() if order_side is not None else ""
+        if side_u == "BUY":
+            if spec.multiplier_up is not None and order_price > (ref_price * spec.multiplier_up):
+                return False
+            return True
+        if side_u == "SELL":
+            if spec.multiplier_down is not None and order_price < (ref_price * spec.multiplier_down):
+                return False
+            return True
         if spec.multiplier_up is not None and order_price > (ref_price * spec.multiplier_up):
             return False
         if spec.multiplier_down is not None and order_price < (ref_price * spec.multiplier_down):

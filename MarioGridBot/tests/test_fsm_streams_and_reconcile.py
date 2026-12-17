@@ -474,6 +474,97 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(old_ids.isdisjoint(new_ids))
             self.assertEqual(set(ex.open_orders.keys()), new_ids)
 
+    async def test_partial_unload_external_cancel_heal_and_all_log_output(self) -> None:
+        """Проверяет аудит-логи в logs/all.log (OPEN, PARTIAL/FULL ДОБОР/ПИЛЛИНГ, CANCEL_HEAL), учёт пиллинга и ноль дыр."""
+        import logging
+        from unittest.mock import patch
+        from MarioGridBot import c_log
+
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "logs"
+            slot_id = "audit_log_slot"
+            logger_name = f"mariogrid.LifecycleFSM[{slot_id}]"
+            file_hdlr = c_log.LineRotatingFileHandler(logs_dir / "all.log", max_lines=5000, backup_count=1)
+            file_hdlr.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-7s | %(name)s | %(message)s"))
+            target_logger = logging.getLogger(logger_name)
+            try:
+                with patch.dict(os.environ, {"MARIOGRID_SILENT": "0"}):
+                    target_logger.setLevel(logging.INFO)
+                    target_logger.addHandler(file_hdlr)
+                    ex = MockBinanceExchange()
+                    ex.prices["SOLUSDT"] = 100.0
+                    app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
+                    slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_main"])
+                    slot_cfg["symbols"] = ["SOLUSDT"]
+                    passport = StrictConfigLoader.load_strategy_passport(STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", slot_id, slot_cfg)
+                    specs = SpecManager({"SOLUSDT": {"tick_size": "0.01", "step_size": "0.01", "min_qty": "0.01", "min_notional_usd": 5.0}})
+                    fsm = PositionLifecycleFSM(
+                        passport, ex, specs, RuntimeStateStore(Path(td) / "rt"),
+                        GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
+                        GridValidator(specs, 0.05), GridTopologyHealer(specs, True, 0.05, 1e-8, 5),
+                        GridAnalyticsManager(slot_id, passport.strategy_id, 1000.0, ("SOLUSDT",), JsonCsvAnalyticsStore(slot_id, Path(td) / "an", 300, 30.0), 0.0),
+                        1e-8, 0.0005, liquidation_retry_delay_sec=0.0,
+                    )
+                    uds = BinanceUserDataStream("t", "https://fapi.binance.com", "wss://fstream.binance.com", UserDataStreamConfig(1500.0, 15.0, 30.0, 2.0), ["SOLUSDT"], fsm.on_position_update, fsm.on_order_trade_update)
+                    fsm.set_trading_enabled(True)
+                    fsm.on_price_tick("SOLUSDT", 100.0)
+                    await fsm.handle_markov_signal(self._signal("SOLUSDT", "SHORT", 100.0), [])
+                    st = fsm.states["SOLUSDT"]["SHORT"]
+                    anchor = st.anchor_index
+                    assert anchor is not None
+
+                    # 1. Исполняется добор L[anchor+1] -> ставится контр-UNLOAD на anchor
+                    acc_lvl = st.levels[anchor + 1]
+                    assert acc_lvl.order_id is not None
+                    ex.prices["SOLUSDT"] = acc_lvl.price
+                    fsm.on_price_tick("SOLUSDT", acc_lvl.price)
+                    await uds.dispatch_raw_event(ex.simulate_limit_fill_payload(acc_lvl.order_id, realized_pnl=0.0))
+                    self.assertEqual(st.cur_grid_index, anchor + 1)
+                    self.assertEqual(st.levels[anchor].status, "OPEN")
+
+                    # 2. Частичное, затем полное исполнение контр-UNLOAD на anchor (ПИЛЛИНГ)
+                    unl_lvl = st.levels[anchor]
+                    assert unl_lvl.order_id is not None
+                    part_ev = {
+                        "e": "ORDER_TRADE_UPDATE", "E": 1_700_000_015_000,
+                        "o": {
+                            "s": "SOLUSDT", "ps": "SHORT", "S": "BUY", "i": unl_lvl.order_id,
+                            "c": unl_lvl.client_order_id or "", "X": "PARTIALLY_FILLED", "o": "LIMIT",
+                            "p": str(unl_lvl.price), "ap": str(unl_lvl.price), "q": str(unl_lvl.order_qty),
+                            "z": str(round(unl_lvl.order_qty * 0.5, 2)), "l": str(round(unl_lvl.order_qty * 0.5, 2)),
+                            "rp": "1.20", "n": "0.02", "N": "USDT",
+                        },
+                    }
+                    ex.prices["SOLUSDT"] = unl_lvl.price
+                    fsm.on_price_tick("SOLUSDT", unl_lvl.price)
+                    await uds.dispatch_raw_event(part_ev)
+                    full_ev = ex.simulate_limit_fill_payload(unl_lvl.order_id, realized_pnl=1.30)
+                    full_ev["o"]["n"] = "0.03"
+                    await uds.dispatch_raw_event(full_ev)
+                    self.assertEqual(st.peels_count, 1)
+                    self.assertAlmostEqual(st.peel_realized_net_usd, 2.45, places=6)
+                    self.assertEqual(st.levels[anchor + 1].status, "OPEN")
+
+                    # 3. Внешняя отмена CANCELED на живом ордере -> немедленное авто-лечение без дыр
+                    victim = st.levels[anchor + 1]
+                    victim_oid = victim.order_id
+                    assert victim_oid is not None
+                    ex.open_orders.pop(victim_oid, None)
+                    await uds.dispatch_raw_event({
+                        "e": "ORDER_TRADE_UPDATE", "E": 1_700_000_020_000,
+                        "o": {"s": "SOLUSDT", "ps": "SHORT", "S": "SELL", "i": victim_oid, "c": victim.client_order_id or "", "X": "CANCELED", "o": "LIMIT", "p": str(victim.price), "ap": "0", "q": str(victim.order_qty), "z": "0", "l": "0", "rp": "0", "n": "0", "N": "USDT"},
+                    })
+                    self.assertEqual(victim.status, "OPEN")
+                    self.assertIsNotNone(victim.order_id)
+                    self.assertNotEqual(victim.order_id, victim_oid)
+            finally:
+                target_logger.removeHandler(file_hdlr)
+                logging.getLogger(logger_name).handlers.clear()
+
+            log_text = (logs_dir / "all.log").read_text(encoding="utf-8")
+            for marker in ("GRID OPEN", "ДОБОР/ACC", "FILL PARTIAL (ПИЛЛИНГ/UNLOAD)", "FILL FULL (ПИЛЛИНГ/UNLOAD)", "PING-PONG REPAIR", "CANCEL_HEAL REPAIR", "externally"):
+                self.assertIn(marker, log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

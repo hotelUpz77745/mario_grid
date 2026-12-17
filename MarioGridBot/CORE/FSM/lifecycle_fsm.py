@@ -13,6 +13,10 @@ from MarioGridBot.CORE.events import (
     DomainEvent, GridClosedEvent, GridOpenedEvent, OrderTradeUpdateEvent, OrphanCleanedEvent, PositionUpdateEvent,
 )
 from MarioGridBot.CORE.FSM.cycle_finalizer import CycleFinalizer
+from MarioGridBot.CORE.FSM.fsm_audit_logger import (
+    apply_full_fill_and_log, find_level_for_order, log_external_cancel, log_grid_opened,
+    log_repair_applied, record_and_log_partial_fill,
+)
 from MarioGridBot.CORE.FSM.grid_order_executor import GridOrderExecutor
 from MarioGridBot.CORE.GRID.grid_builder import AtrRangeGridBuilder, GridBlueprint
 from MarioGridBot.CORE.GRID.grid_rebuilder import GridRangeRebuilder
@@ -346,6 +350,7 @@ class PositionLifecycleFSM:
             if self.analytics is not None:
                 self.analytics.update_active_grids(self.get_active_states(), self.last_prices, self.get_equity_usd())
                 self.analytics.flush()
+            log_grid_opened(self.logger, state, active_bp, placed)
             self._emit_event(GridOpenedEvent(
                 self.passport.slot_id, sym, side, active_bp.grid_mode, active_bp.atr_cap_mode, fill_px, fill_qty,
                 active_bp.allocated_notional_usd, active_bp.lower_price, active_bp.upper_price,
@@ -387,18 +392,7 @@ class PositionLifecycleFSM:
         return actions
 
     def _find_level(self, state: GridPositionState, ev: OrderTradeUpdateEvent) -> Optional[GridLevelState]:
-        for lvl in state.levels:
-            if lvl.order_id is not None and lvl.order_id == ev.order_id:
-                return lvl
-        if ev.client_order_id:
-            for lvl in state.levels:
-                if lvl.client_order_id == ev.client_order_id:
-                    return lvl
-        if ev.price > 0.0:
-            for lvl in state.levels:
-                if self.spec_manager.price_ticks_equal(state.symbol, ev.price, lvl.price, tolerance_ticks=1.0):
-                    return lvl
-        return None
+        return find_level_for_order(self.spec_manager, state, ev)
 
     async def on_order_trade_update(self, event: OrderTradeUpdateEvent) -> None:
         sym, side = event.symbol, event.position_side
@@ -408,63 +402,55 @@ class PositionLifecycleFSM:
             state = self.states[sym][side]
             if state.lifecycle not in (PositionLifecycleState.ACTIVE, PositionLifecycleState.PLACING_GRID) or not state.has_saved_grid():
                 return
-            level = self._find_level(state, event)
+            level = find_level_for_order(self.spec_manager, state, event)
             if level is None:
                 return
-
             if event.status in ("CANCELED", "EXPIRED"):
                 if level.order_id == event.order_id:
-                    level.order_id = None
-                    level.status = "CANCELED"
+                    level.order_id, level.status = None, "CANCELED"
                     self._persist(sym)
+                    paused = (state.lifecycle != PositionLifecycleState.ACTIVE) or (not self.trading_enabled)
+                    log_external_cancel(self.logger, state, level, event, paused=paused)
+                    if not paused:
+                        fb_px = state.avg_entry_price or state.entry_price or 0.0
+                        await self._sync_and_heal_locked(state, False, 0.0, event.event_time_ms, fb_px, None, "CANCEL_HEAL")
                 return
             if event.status == "PARTIALLY_FILLED":
-                state.realized_grid_pnl_usd += event.realized_pnl_usd
-                if event.commission_asset in ("USDT", "BUSD", "USDC", ""):
-                    state.accrued_fees_usd += abs(event.commission_amount)
+                record_and_log_partial_fill(self.logger, state, level, event)
                 self._persist(sym)
                 return
-            if event.status != "FILLED":
-                return
-            if level.status == "FILLED" and level.order_id is None and state.cur_grid_index == level.index:
+            if event.status != "FILLED" or (
+                level.status == "FILLED" and level.order_id is None and state.cur_grid_index == level.index
+            ):
                 return
 
-            exec_qty = event.executed_qty if event.executed_qty > 0.0 else level.order_qty
-            fill_px = event.avg_price if event.avg_price > 0.0 else (event.price if event.price > 0.0 else level.price)
-            is_open_fill = (side == "LONG" and event.order_side == "BUY") or (
-                side == "SHORT" and event.order_side == "SELL"
-            )
-            state.record_level_fill(
-                level, exec_qty, fill_px, is_unload=(not is_open_fill),
-                realized_pnl_usd=event.realized_pnl_usd,
-                fee_asset=event.commission_asset, fee_amount=event.commission_amount,
-            )
+            is_open_fill, exec_qty, fill_px = apply_full_fill_and_log(self.logger, state, level, event)
             if level.index == state.final_unload_edge_index():
                 await self._close_side_locked(state, fill_px, "EDGE_TP", "", is_edge=True)
                 return
+            await self._sync_and_heal_locked(
+                state, is_open_fill, exec_qty, event.event_time_ms, fill_px, level.index, "PING-PONG"
+            )
 
-            open_orders = await self.broker.fetch_open_orders(sym)
-            positions = await self.broker.fetch_positions(sym)
-            self._sync_qty_from_positions_or_delta(state, is_open_fill, exec_qty, event.event_time_ms, positions)
-            self._persist(sym)
-
-            if open_orders is None:
-                self.logger.warning(f"[{sym}][{side}] fetch_open_orders failed on fill L{level.index} -> repair deferred")
-                return
-
-            cur_px = self.last_prices.get(sym, fill_px)
-            plan = self.healer.plan_repair(state, open_orders, cur_px, state.position_qty, filled_level_index=level.index)
-            if plan.sl_breached:
-                await self._close_side_locked(state, cur_px, "STOP_LOSS", f"SL breached @ {cur_px:.6g}")
-                return
-            if plan.edge_reached:
-                await self._close_side_locked(state, cur_px, "EDGE_TP", "", is_edge=True)
-                return
-
-            await self.executor.apply_repair_plan(state, plan)
-            self._persist(sym)
-            if self.analytics is not None:
-                self.analytics.update_active_grids(self.get_active_states(), self.last_prices, self.get_equity_usd())
+    async def _sync_and_heal_locked(
+        self, state: GridPositionState, is_open_fill: bool, exec_qty: float,
+        ev_ms: int, fallback_px: float, filled_idx: Optional[int], source: str,
+    ) -> None:
+        sym = state.symbol
+        open_orders = await self.broker.fetch_open_orders(sym)
+        positions = await self.broker.fetch_positions(sym)
+        if positions is not None or exec_qty > 0.0:
+            self._sync_qty_from_positions_or_delta(state, is_open_fill, exec_qty, ev_ms, positions)
+        self._persist(sym)
+        if open_orders is None:
+            self.logger.warning(f"[{sym}][{state.side}] fetch_open_orders failed ({source}) -> repair deferred")
+            return
+        cur_px = self.last_prices.get(sym, fallback_px)
+        res = await self._apply_repair_or_close_locked(
+            state, open_orders, cur_px, filled_idx, source, f"SL breached @ {cur_px:.6g}"
+        )
+        if isinstance(res, dict) and self.analytics is not None:
+            self.analytics.update_active_grids(self.get_active_states(), self.last_prices, self.get_equity_usd())
 
     async def on_position_update(self, event: PositionUpdateEvent) -> None:
         sym, side = event.symbol, event.side
@@ -504,12 +490,17 @@ class PositionLifecycleFSM:
                         )
                         detail = f"Final unload edge L{edge_idx} completed (ACCOUNT_UPDATE arrived first)"
 
-                exit_px = self.last_prices.get(sym, state.avg_entry_price or state.entry_price or 0.0)
-                await self.broker.cancel_orders_for_side(sym, side)
-                rec = await self.finalizer.build_cycle_record(state, exit_px, reason, detail)
-                self._commit_finalized_record_locked(state, rec)
+                await self._finalize_external_close_locked(state, reason, detail)
                 return
             self._persist(sym)
+
+    async def _finalize_external_close_locked(
+        self, state: GridPositionState, reason: ExitReasonType, detail: str
+    ) -> None:
+        exit_px = self.last_prices.get(state.symbol, state.avg_entry_price or state.entry_price or 0.0)
+        await self.broker.cancel_orders_for_side(state.symbol, state.side)
+        rec = await self.finalizer.build_cycle_record(state, exit_px, reason, detail)
+        self._commit_finalized_record_locked(state, rec)
 
     async def check_stop_losses(self) -> int:
         triggered = 0
@@ -549,8 +540,7 @@ class PositionLifecycleFSM:
 
             if state.lifecycle in (PositionLifecycleState.IDLE, PositionLifecycleState.PENDING_ENTRY):
                 if live_qty > eps:
-                    if await self._cleanup_orphan_locked(state, live_qty):
-                        res["orphans_cleaned"] = 1
+                    res["orphans_cleaned"] = int(await self._cleanup_orphan_locked(state, live_qty))
                     return res
                 if side_orders:
                     ids = [int(o["orderId"]) for o in side_orders]
@@ -560,39 +550,36 @@ class PositionLifecycleFSM:
                     state.reset_to_default(now_ts_ms=self._clock_ms())
                     self._persist(sym)
                 return res
-
             if live_qty <= eps:
-                await self.broker.cancel_orders_for_side(sym, side)
-                exit_px = self.last_prices.get(sym, state.avg_entry_price or state.entry_price or 0.0)
-                rec = await self.finalizer.build_cycle_record(state, exit_px, "EXTERNAL_CLOSE", "Closed during downtime")
-                self._commit_finalized_record_locked(state, rec)
+                await self._finalize_external_close_locked(state, "EXTERNAL_CLOSE", "Closed during downtime")
                 res["closed_finalized"] = 1
                 return res
-
             if not state.has_saved_grid():
-                if await self._cleanup_orphan_locked(state, live_qty):
-                    res["orphans_cleaned"] = 1
+                res["orphans_cleaned"] = int(await self._cleanup_orphan_locked(state, live_qty))
                 return res
-
-            state.lifecycle = PositionLifecycleState.ACTIVE
-            state.in_position = True
-            state.position_qty = live_qty
+            state.lifecycle, state.in_position, state.position_qty = PositionLifecycleState.ACTIVE, True, live_qty
             if live_entry > 0.0:
                 state.avg_entry_price = live_entry
             cur_px = self.last_prices.get(sym, live_entry or state.entry_price or 0.0)
-            plan = self.healer.plan_repair(state, side_orders, cur_px, live_qty, filled_level_index=None)
-
-            if plan.sl_breached:
-                if await self._close_side_locked(state, cur_px, "STOP_LOSS", f"SL on reconcile @ {cur_px:.6g}"):
-                    res["sl"] = 1
-                return res
-            if plan.edge_reached:
-                if await self._close_side_locked(state, cur_px, "EDGE_TP", "", is_edge=True):
-                    res["edge"] = 1
-                return res
-
-            applied = await self.executor.apply_repair_plan(state, plan)
-            res["healed_canceled"] = applied["canceled"]
-            res["healed_placed"] = applied["placed"]
-            self._persist(sym)
+            applied = await self._apply_repair_or_close_locked(
+                state, side_orders, cur_px, None, "RECONCILE", f"SL on reconcile @ {cur_px:.6g}"
+            )
+            if applied in ("SL", "EDGE"):
+                res[applied.lower()] = 1
+            elif isinstance(applied, dict):
+                res["healed_canceled"], res["healed_placed"] = applied["canceled"], applied["placed"]
             return res
+
+    async def _apply_repair_or_close_locked(
+        self, state: GridPositionState, open_orders: Sequence[Dict[str, Any]],
+        cur_px: float, filled_idx: Optional[int], source: str, sl_detail: str,
+    ) -> Any:
+        plan = self.healer.plan_repair(state, open_orders, cur_px, state.position_qty, filled_level_index=filled_idx)
+        if plan.sl_breached:
+            return "SL" if await self._close_side_locked(state, cur_px, "STOP_LOSS", sl_detail) else "CLOSE_FAILED"
+        if plan.edge_reached:
+            return "EDGE" if await self._close_side_locked(state, cur_px, "EDGE_TP", "", is_edge=True) else "CLOSE_FAILED"
+        applied = await self.executor.apply_repair_plan(state, plan)
+        self._persist(state.symbol)
+        log_repair_applied(self.logger, state, plan, applied, source=source)
+        return applied

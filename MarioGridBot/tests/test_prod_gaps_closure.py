@@ -232,6 +232,13 @@ class TestProdGapsClosure(unittest.IsolatedAsyncioTestCase):
         }
         specs = SpecManager()
         specs.load_exchange_info_payload(payload)
+        # Биржевое правило Binance USD-M Futures PERCENT_PRICE:
+        # BUY ограничен сверху (multiplierUp), снизу не ограничен; SELL ограничен снизу (multiplierDown), сверху не ограничен.
+        self.assertFalse(specs.check_percent_price("SOLUSDT", 120.0, 100.0, order_side="BUY"))
+        self.assertTrue(specs.check_percent_price("SOLUSDT", 90.0, 100.0, order_side="BUY"))
+        self.assertTrue(specs.check_percent_price("SOLUSDT", 120.0, 100.0, order_side="SELL"))
+        self.assertFalse(specs.check_percent_price("SOLUSDT", 90.0, 100.0, order_side="SELL"))
+        self.assertTrue(specs.check_percent_price("SOLUSDT", 104.0, 100.0, order_side="BUY"))
         self.assertFalse(specs.check_percent_price("SOLUSDT", 120.0, 100.0))
         self.assertTrue(specs.check_percent_price("SOLUSDT", 104.0, 100.0))
 
@@ -254,9 +261,9 @@ class TestProdGapsClosure(unittest.IsolatedAsyncioTestCase):
         healer = GridTopologyHealer(specs, True, 0.05, 1e-8, max_active_limit_orders_per_side=5)
         plan = healer.plan_repair(st, [], current_price=100.0, live_position_qty=bp.initial_entry_qty)
         self.assertTrue(plan.orders_to_place)
+        self.assertEqual(plan.skipped_levels, [])
         for p in plan.orders_to_place:
-            self.assertGreaterEqual(p.price, 95.0)
-            self.assertLessEqual(p.price, 105.0)
+            self.assertTrue(specs.check_percent_price("SOLUSDT", p.price, 100.0, order_side=p.order_side))
 
     async def test_preflight_respects_disabled_time_sync_and_enforces_hedge_mode(self) -> None:
         raw_bf = copy.deepcopy(StrictConfigLoader.read_json(APP_CFG_PATH)["binance_futures"])

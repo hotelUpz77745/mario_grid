@@ -395,6 +395,95 @@ class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
             analytics.record_completed_cycle(rec, 1001.9)
             self.assertEqual(await replay_today_signals_for_slots([slot], is_paused=False, enabled=True), 0)
 
+    async def test_paper_ping_pong_multi_oscillation_short_and_restart_zero_holes(self) -> None:
+        """Сквозной тест SHORT + PERCENT_PRICE(1.05/0.95): после каждого добора, пиллинга и рестарта окно 5+5 без дыр."""
+        from MarioGridBot.CORE.GRID.topology_healer import select_active_window_indices
+        from MarioGridBot.CORE.capital_profile import compute_state_capital_profile
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            app_cfg = StrictConfigLoader.read_json(PAPER_CFG_PATH)
+            slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_paper"])
+            slot_cfg["symbols"] = ["XRPUSDT"]
+            passport = StrictConfigLoader.load_strategy_passport(STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "xrp_slot", slot_cfg)
+            specs = SpecManager(
+                specs_cfg={
+                    "XRPUSDT": {
+                        "tick_size": "0.0001", "step_size": "0.1", "min_qty": "0.1",
+                        "min_notional_usd": 5.0, "multiplier_up": 1.05, "multiplier_down": 0.95,
+                    }
+                }
+            )
+            p_cfg = PaperBrokerConfig(0.0, 0.0002, 0.0005, fill_on_touch=True)
+            b_store = PaperBrokerStore(tmp / "broker")
+            r_store = RuntimeStateStore(tmp / "rt")
+            an = GridAnalyticsManager("xrp_slot", passport.strategy_id, 1000.0, ("XRPUSDT",), JsonCsvAnalyticsStore("xrp_slot", tmp / "an", 300, 30.0), 0.0)
+            broker = PaperGridBroker("xrp_slot", p_cfg, specs, b_store, 1e-8)
+            fsm = PositionLifecycleFSM(
+                passport, broker, specs, r_store,
+                GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.005),
+                GridValidator(specs, 0.005),
+                GridTopologyHealer(specs, True, 0.005, 1e-8, max_active_limit_orders_per_side=5),
+                an, 1e-8, p_cfg.taker_fee_rate, income_collector=broker, liquidation_retry_delay_sec=0.0,
+            )
+            broker.set_stream_callbacks(fsm.on_position_update, fsm.on_order_trade_update)
+            fsm.set_trading_enabled(True)
+            fsm.on_price_tick("XRPUSDT", 0.7438)
+            broker.update_price("XRPUSDT", 0.7438)
+            sig = MarkovSignalEvent("XRPUSDT", "SHORT", int(time.time() * 1000), 0.7438, "BEAR", -0.85, 0.9, 1.75, 0.0153725, 0.30)
+            self.assertTrue(await fsm.handle_markov_signal(sig, []))
+            st = fsm.states["XRPUSDT"]["SHORT"]
+            anchor = st.cur_grid_index
+            assert anchor is not None
+
+            def _assert_zero_window_holes(cur_st: Any, cur_px: float) -> None:
+                c_idx = cur_st.cur_grid_index
+                assert c_idx is not None
+                t_acc, t_unl = select_active_window_indices(cur_st, c_idx, 5, True)
+                self.assertEqual([i for i in t_acc if cur_st.levels[i].status != "OPEN"], [])
+                self.assertEqual([i for i in t_unl if cur_st.levels[i].status != "OPEN"], [])
+                prof = compute_state_capital_profile(cur_st, cur_px)
+                self.assertEqual(prof["open_acc_count"], len(t_acc))
+                self.assertEqual(prof["open_unload_count"], len(t_unl))
+
+            _assert_zero_window_holes(st, 0.7438)
+            now_ms = int(time.time() * 1000) + 1000
+            # Шаг 1: добор L[anchor+1] и L[anchor+2] -> окно 5+5 без единой дыры (включая L35!)
+            for step, lvl_idx in enumerate((anchor + 1, anchor + 2), start=1):
+                px = st.levels[lvl_idx].price
+                fsm.on_price_tick("XRPUSDT", px)
+                self.assertEqual(await broker.on_price_tick("XRPUSDT", px, now_ms + step * 1000), 1)
+                self.assertEqual(st.cur_grid_index, lvl_idx)
+                _assert_zero_window_holes(st, px)
+
+            # Шаг 2: откат вниз по разгрузке L[anchor+1], затем L[anchor], затем L[anchor-1] -> после каждого пиллинга ставится контр-SELL
+            for step, lvl_idx in enumerate((anchor + 1, anchor, anchor - 1), start=1):
+                px = st.levels[lvl_idx].price
+                fsm.on_price_tick("XRPUSDT", px)
+                self.assertEqual(await broker.on_price_tick("XRPUSDT", px, now_ms + 5000 + step * 1000), 1)
+                self.assertEqual(st.cur_grid_index, lvl_idx)
+                self.assertEqual(st.peels_count, step)
+                _assert_zero_window_holes(st, px)
+
+            # Шаг 3: перезагрузка рантайма и REST-сверка после внешней потери одной лимитки
+            broker2 = PaperGridBroker("xrp_slot", p_cfg, specs, b_store, 1e-8)
+            dead_oid = st.levels[st.cur_grid_index + 1].order_id
+            assert dead_oid is not None
+            broker2._open_orders.pop(dead_oid, None)
+            fsm2 = PositionLifecycleFSM(
+                passport, broker2, specs, r_store,
+                GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.005),
+                GridValidator(specs, 0.005), GridTopologyHealer(specs, True, 0.005, 1e-8, 5),
+                an, 1e-8, p_cfg.taker_fee_rate, income_collector=broker2, liquidation_retry_delay_sec=0.0,
+            )
+            fsm2.set_trading_enabled(True)
+            last_px = st.levels[st.cur_grid_index].price
+            fsm2.on_price_tick("XRPUSDT", last_px)
+            rec2 = ExchangeReconciler(fsm2)
+            r_stats = await rec2.reconcile_all()
+            self.assertEqual(r_stats["healed_orders_placed"], 1)
+            _assert_zero_window_holes(fsm2.states["XRPUSDT"]["SHORT"], last_px)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -201,6 +201,67 @@ class TestGridTopologyHealer(unittest.TestCase):
         self.assertEqual(placed_idxs[0], 10)  # дист 2 от 8 -> первый
         self.assertTrue(all(o.qty == 1.0 for o in plan.orders_to_place))
 
+    def test_short_tight_percent_price_places_deep_sell_and_records_invalid_skip(self) -> None:
+        """Регрессия XRPUSDT: SELL выше +5% при multiplier_up=1.05 разрешён и не оставляет дыру в окне Добора."""
+        xrp_specs = SpecManager(
+            specs_cfg={
+                "XRPUSDT": {
+                    "tick_size": "0.0001", "step_size": "0.1", "min_qty": "0.1",
+                    "min_notional_usd": 5.0, "multiplier_up": 1.05, "multiplier_down": 0.95,
+                }
+            }
+        )
+        healer = GridTopologyHealer(xrp_specs, True, 0.005, 1e-8, max_active_limit_orders_per_side=5)
+        # 36 уровней (0..35), anchor=29 -> после добора на L30 (0.7547) L35 (0.8096 > 0.7547*1.05) обязан поставиться!
+        levels = []
+        for i in range(36):
+            px = round(0.3719 + i * 0.0125, 4)
+            if i == 30:
+                px = 0.7547
+            elif i > 30:
+                px = round(0.7547 + (i - 30) * 0.011, 4)  # L35 = 0.8097 (> 0.7547 * 1.05 = 0.7924)
+            role = "ANCHOR" if i == 29 else ("UNLOAD" if i < 29 else "ACCUMULATE")
+            oside = None if i == 29 else ("BUY" if i < 29 else "SELL")
+            levels.append(GridLevelState(i, px, role, oside, 18.0, 0.0 if role == "ANCHOR" else 18.0))  # type: ignore[arg-type]
+        st = GridPositionState(
+            symbol="XRPUSDT", side="SHORT", lifecycle=PositionLifecycleState.ACTIVE, in_position=True,
+            entry_price=0.7422, avg_entry_price=0.7425, position_qty=30.0 * 18.0,
+            lower_price=levels[0].price, upper_price=levels[-1].price, stop_loss_price=0.8206,
+            anchor_index=29, cur_grid_index=29, single_level_qty=18.0, levels=levels,
+        )
+        open_orders = [
+            {"symbol": "XRPUSDT", "positionSide": "SHORT", "orderId": 100 + i, "side": levels[i].order_side,
+             "price": str(levels[i].price), "origQty": "18.0", "executedQty": "0.0"}
+            for i in (24, 25, 26, 27, 28, 31, 32, 33, 34)
+        ]
+        plan = healer.plan_repair(st, open_orders, current_price=0.7547, live_position_qty=30.0 * 18.0, filled_level_index=30)
+        self.assertEqual(plan.new_cur_grid_index, 30)
+        self.assertEqual(plan.orders_to_cancel, [124])  # L24 ушёл за окно 25..29
+        placed_idxs = {o.level_index for o in plan.orders_to_place}
+        self.assertEqual(placed_idxs, {29, 35})  # L29 UNLOAD BUY + L35 ACCUMULATE SELL без дыры!
+        self.assertEqual(plan.skipped_levels, [])
+
+        # Обратный пример: цена ниже SL (0.78 < 0.8206), но выше пропущенного ACCUMULATE L30 (0.7547) -> NON_PASSIVE в skipped_levels
+        st.cur_grid_index = 29
+        st.levels[30].price = 0.7547
+        plan_bad = healer.plan_repair(st, [], current_price=0.78, live_position_qty=29.0 * 18.0, filled_level_index=None)
+        self.assertTrue(any(idx == 30 and "NON_PASSIVE" in why for idx, _, why in plan_bad.skipped_levels))
+
+        # И для UNLOAD SELL на LONG: SELL ниже cur * multiplier_down (90 < 100 * 0.95) ловится как PERCENT_PRICE
+        st_l = _make_active_grid_state("LONG")
+        st_l.levels[4].price = 90.0
+        st_l.levels[4].status = "IDLE"
+        st_l.levels[4].order_id = None
+        healer_pct = GridTopologyHealer(xrp_specs, True, 0.005, 1e-8)
+        xrp_specs.upsert_spec("SOLUSDT", "0.01", "0.01", "0.01", 5.0, multiplier_up=1.05, multiplier_down=0.95)
+        open_l = [
+            {"symbol": "SOLUSDT", "positionSide": "LONG", "orderId": 1000 + i, "side": st_l.levels[i].order_side,
+             "price": str(st_l.levels[i].price), "origQty": "1.0", "executedQty": "0.0"}
+            for i in (0, 1, 2, 5)
+        ]
+        plan_pct = healer_pct.plan_repair(st_l, open_l, current_price=100.0, live_position_qty=2.0, filled_level_index=3)
+        self.assertTrue(any(idx == 4 and "PERCENT_PRICE" in why for idx, _, why in plan_pct.skipped_levels))
+
 
 if __name__ == "__main__":
     unittest.main()

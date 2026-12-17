@@ -133,6 +133,7 @@ class TopologyRepairPlan:
     orders_to_cancel: List[int] = field(default_factory=list)
     orders_to_place: List[PlannedLimitOrder] = field(default_factory=list)
     matched_orders: Dict[int, int] = field(default_factory=dict)
+    skipped_levels: List[Tuple[int, str, str]] = field(default_factory=list)
     edge_reached: bool = False
     sl_breached: bool = False
     reason: str = ""
@@ -405,6 +406,7 @@ class GridTopologyHealer:
             # Для ACCUMULATE требуем строго пассивную цену (не докупаем хуже уровня).
             # Для UNLOAD допускаем GTC-ордер даже если цена уже ушла дальше в нашу сторону (исполнится по лучшей цене и закроет дыру).
             if exp_role == "ACCUMULATE" and not self._is_passive_price(exp_side, lvl.price, current_price):
+                plan.skipped_levels.append((lvl.index, exp_role, f"NON_PASSIVE({exp_side}@{lvl.price:.6g}_vs_{current_price:.6g})"))
                 continue
 
             if exp_role == "ACCUMULATE":
@@ -412,6 +414,7 @@ class GridTopologyHealer:
                 qty = self.spec_manager.round_qty(state.symbol, raw_qty)
             else:
                 if remaining_unload_qty <= self.qty_zero_epsilon:
+                    plan.skipped_levels.append((lvl.index, exp_role, "NO_UNLOAD_QTY"))
                     continue
                 target_q = state.interval_qty_for_level(lvl.index)
                 if target_q <= 0.0:
@@ -419,16 +422,22 @@ class GridTopologyHealer:
                 alloc_q = min(target_q, remaining_unload_qty)
                 qty = self.spec_manager.round_qty(state.symbol, alloc_q)
                 if qty <= 0.0:
+                    plan.skipped_levels.append((lvl.index, exp_role, "QTY_ZERO_AFTER_ROUND"))
                     continue
                 remaining_unload_qty = max(0.0, remaining_unload_qty - qty)
 
             if qty <= 0.0:
+                plan.skipped_levels.append((lvl.index, exp_role, "QTY_ZERO"))
                 continue
             if not self.spec_manager.check_min_notional(
                 state.symbol, qty, lvl.price, safety_ratio=self.min_notional_safety_ratio
             ):
+                plan.skipped_levels.append((lvl.index, exp_role, f"MIN_NOTIONAL({qty * lvl.price:.2f})"))
                 continue
-            if current_price > 0.0 and not self.spec_manager.check_percent_price(state.symbol, lvl.price, current_price):
+            if current_price > 0.0 and not self.spec_manager.check_percent_price(
+                state.symbol, lvl.price, current_price, order_side=exp_side
+            ):
+                plan.skipped_levels.append((lvl.index, exp_role, f"PERCENT_PRICE({exp_side}@{lvl.price:.6g}_vs_{current_price:.6g})"))
                 continue
 
             plan.orders_to_place.append(
