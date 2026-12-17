@@ -50,6 +50,7 @@ from MarioGridBot.CORE.spec_manager import SpecManager
 from MarioGridBot.STORAGE.analytics_store import JsonCsvAnalyticsStore
 from MarioGridBot.STORAGE.json_io import atomic_write_json
 from MarioGridBot.STORAGE.runtime_store import RuntimeStateStore
+from MarioGridBot.STORAGE.sizing_bootstrap import PerSymbolSizingBootstrap
 from MarioGridBot.STORAGE.spec_cache_store import JsonSpecCacheStore
 from MarioGridBot.TG.alert_formatter import format_domain_event_html
 from MarioGridBot.TG.tg_adapter import TelegramAdapter, create_tg_heartbeat_callback, resolve_tg_token_from_env
@@ -298,7 +299,7 @@ class MarioGridPaperRuntime:
         tg_token = resolve_tg_token_from_env(tg_env_name) if tg_enabled else ""
         tg_adapter = TelegramAdapter(token=tg_token, chat_ids=allowed_users) if (tg_enabled and tg_token) else None
 
-        passports = StrictConfigLoader.load_enabled_slots(p_dir, app_cfg)
+        passports = PerSymbolSizingBootstrap.load_enabled_slots_with_sizing(p_dir, app_cfg)
         runtime_ref: List[Optional["MarioGridPaperRuntime"]] = [None]
 
         def _sink(ev: DomainEvent) -> None:
@@ -345,7 +346,7 @@ class MarioGridPaperRuntime:
             market_sentinel = MarketSentinel(p.market_sentinel, p.symbols)
             portfolio_risk_guard = PortfolioRiskGuard(p.portfolio_risk, p.start_balance_usd)
             grid_builder = GridBuilderFactory.create(
-                p.grid, GridCapitalSizer(p.sizing), spec_manager, bf_cfg.min_notional_safety_ratio
+                p.grid, GridCapitalSizer(p.sizing, p.symbol_sizing), spec_manager, bf_cfg.min_notional_safety_ratio
             )
             grid_rebuilder = GridRangeRebuilder(
                 p.grid, spec_manager, bf_cfg.min_notional_safety_ratio, bf_cfg.qty_zero_epsilon

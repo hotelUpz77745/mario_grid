@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from MarioGridBot.CORE.config_loader import GridConfig, SizingConfig
 from MarioGridBot.CORE.GRID.tail_merger import (
@@ -173,8 +173,21 @@ class GridCapitalSizer:
     4. reinvest_risk_parity_grid: то же, но min/max коридор (и фикс-риск фоллбек) масштабируются от equity / start_balance_usd.
     """
 
-    def __init__(self, cfg: SizingConfig):
+    def __init__(
+        self,
+        cfg: SizingConfig,
+        symbol_configs: Optional[Dict[str, SizingConfig]] = None,
+    ):
         self.cfg = cfg
+        self.symbol_configs: Dict[str, SizingConfig] = (
+            {str(k).upper().strip(): v for k, v in symbol_configs.items()} if symbol_configs else {}
+        )
+
+    def sizing_for(self, symbol: Optional[str] = None) -> SizingConfig:
+        if symbol is None:
+            return self.cfg
+        sym_u = str(symbol).upper().strip()
+        return self.symbol_configs[sym_u] if sym_u in self.symbol_configs else self.cfg
 
     def compute_grid_notional_usd(
         self,
@@ -184,25 +197,27 @@ class GridCapitalSizer:
         stop_loss_price: float,
         initial_capital_share: float,
         accumulate_price_shares: List[Tuple[float, float]],
+        symbol: Optional[str] = None,
     ) -> float:
-        mode = self.cfg.mode
+        active_cfg = self.sizing_for(symbol)
+        mode = active_cfg.mode
         conf = max(0.01, float(confidence_multiplier))
 
         if mode == "fixed":
-            mult = conf if self.cfg.fixed_apply_multipliers else 1.0
-            return max(0.0, self.cfg.fixed_notional_usd * mult)
+            mult = conf if active_cfg.fixed_apply_multipliers else 1.0
+            return max(0.0, active_cfg.fixed_notional_usd * mult)
 
         if mode == "reinvest":
-            mult = conf if self.cfg.reinvest_apply_multipliers else 1.0
-            return max(0.0, float(equity_usd) * self.cfg.reinvest_notional_equity_ratio * mult)
+            mult = conf if active_cfg.reinvest_apply_multipliers else 1.0
+            return max(0.0, float(equity_usd) * active_cfg.reinvest_notional_equity_ratio * mult)
 
         scale = (
-            max(0.0, float(equity_usd) / float(self.cfg.start_balance_usd))
-            if (mode == "reinvest_risk_parity_grid" and self.cfg.start_balance_usd and self.cfg.start_balance_usd > 0.0)
+            max(0.0, float(equity_usd) / float(active_cfg.start_balance_usd))
+            if (mode == "reinvest_risk_parity_grid" and active_cfg.start_balance_usd and active_cfg.start_balance_usd > 0.0)
             else 1.0
         )
-        eff_min = self.cfg.risk_min_notional_usd * scale
-        eff_max = self.cfg.risk_max_notional_usd * scale
+        eff_min = active_cfg.risk_min_notional_usd * scale
+        eff_max = active_cfg.risk_max_notional_usd * scale
 
         unit_loss = 0.0
         if entry_price > 0.0:
@@ -214,12 +229,12 @@ class GridCapitalSizer:
         if unit_loss <= 1e-9:
             return eff_min
 
-        if self.cfg.risk_per_trade_equity_ratio is not None:
-            target_risk_usd = max(0.0, float(equity_usd) * self.cfg.risk_per_trade_equity_ratio)
+        if active_cfg.risk_per_trade_equity_ratio is not None:
+            target_risk_usd = max(0.0, float(equity_usd) * active_cfg.risk_per_trade_equity_ratio)
         else:
-            target_risk_usd = self.cfg.risk_per_trade_usd * scale
+            target_risk_usd = active_cfg.risk_per_trade_usd * scale
 
-        mult = conf if self.cfg.risk_apply_multipliers else 1.0
+        mult = conf if active_cfg.risk_apply_multipliers else 1.0
         raw_notional = (target_risk_usd / unit_loss) * mult
         return max(eff_min, min(eff_max, raw_notional))
 
@@ -288,6 +303,7 @@ class AtrRangeGridBuilder:
             stop_loss_price=sl_price,
             initial_capital_share=init_share,
             accumulate_price_shares=acc_shares,
+            symbol=sym,
         )
         unit_qty = self.spec_manager.round_qty(sym, (notional_usd / float(n_total)) / anchor_px)
         if unit_qty <= 0.0:

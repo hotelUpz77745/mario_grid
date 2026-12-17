@@ -23,6 +23,7 @@ from MarioGridBot.CORE.MARKOV.portfolio_risk_guard import PortfolioRiskGuard
 from MarioGridBot.CORE.MARKOV.signal_engine import MarkovSignalEngine
 from MarioGridBot.CORE.models import Candle, MarkovSignalEvent, PositionLifecycleState
 from MarioGridBot.CORE.spec_manager import SpecManager
+from MarioGridBot.STORAGE.sizing_bootstrap import PerSymbolSizingBootstrap
 from MarioGridBacktest.DATA.trade_source import (
     DAY_MS,
     DayTickBatch,
@@ -133,23 +134,18 @@ class TickBacktestRunner:
         strat_dir = (self.bt_dir / str(self.cfg["paths"]["strategies_dir"])).resolve()
         ex_cfg = self.cfg["execution"]
         symbols = [str(s).upper().strip() for s in self.cfg["symbols"]]
+        sizing_dir = (self.bt_dir / str(self.cfg["paths"]["sizing_dir"])).resolve()
         slot_template = {
-            "enabled": True,
-            "api_key_name": "BT",
-            "api_secret_name": "BT",
-            "start_balance_usd": float(ex_cfg["start_balance_usd"]),
-            "max_open_grids": int(ex_cfg["max_open_grids"]),
-            "sizing": self.cfg["sizing"],
-            "symbols": symbols,
+            "enabled": True, "api_key_name": "BT", "api_secret_name": "BT",
+            "start_balance_usd": float(ex_cfg["start_balance_usd"]), "max_open_grids": int(ex_cfg["max_open_grids"]),
+            "sizing": self.cfg["sizing"], "per_symbol_sizing": self.cfg["per_symbol_sizing"], "symbols": symbols,
         }
+        sym_sizing = PerSymbolSizingBootstrap.bootstrap_and_load_for_slot(sizing_dir, slot_template, symbols, create_missing=True)
         names = list(self.cfg["passports"])
         if passport_filter:
             wanted = {w.strip().lower() for w in passport_filter if w.strip()}
             names = [n for n in names if n.lower() in wanted or Path(n).stem.lower() in wanted]
-        return [
-            StrictConfigLoader.load_strategy_passport(strat_dir / fname, f"bt_{Path(fname).stem}", slot_template)
-            for fname in names
-        ]
+        return [StrictConfigLoader.load_strategy_passport(strat_dir / fn, f"bt_{Path(fn).stem}", slot_template, sym_sizing) for fn in names]
 
     def _build_slot(
         self,
@@ -169,7 +165,7 @@ class TickBacktestRunner:
         market_sentinel = MarketSentinel(passport.market_sentinel, passport.symbols)
         portfolio_risk_guard = PortfolioRiskGuard(passport.portfolio_risk, passport.start_balance_usd)
         grid_builder = GridBuilderFactory.create(
-            passport.grid, GridCapitalSizer(passport.sizing), specs, min_notional_safety_ratio
+            passport.grid, GridCapitalSizer(passport.sizing, passport.symbol_sizing), specs, min_notional_safety_ratio
         )
         grid_rebuilder = GridRangeRebuilder(
             passport.grid, specs, min_notional_safety_ratio, sim_cfg.qty_zero_epsilon

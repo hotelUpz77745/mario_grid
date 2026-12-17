@@ -30,6 +30,7 @@
     },
     "paths": {
         "strategies_dir": "../MarioGridBot/CFG/strategies",
+        "sizing_dir": "../MarioGridBot/CFG/sizing",
         "cache_dir": "CACHE",
         "reports_dir": "REPORTS"
     },
@@ -55,9 +56,15 @@
         "io_workers": 8,
         "_desc_io_workers": "Количество потоков параллельного чтения суточных zip-архивов через Polars"
     },
+    "per_symbol_sizing": {
+        "enabled": true,
+        "_desc_enabled": "true = использовать пер-монетные файлы CFG/sizing/symbols/{SYMBOL}.json (в паритете с ПРОД/PAPER)",
+        "template_file": "template.json",
+        "symbols_dir": "symbols"
+    },
     "sizing": {
-        "mode": "risk_parity_grid",
-        "_desc_mode": "Режим бюджета на 1 сетку: 'fixed' | 'reinvest' | 'risk_parity_grid'",
+        "mode": "reinvest_risk_parity_grid",
+        "_desc_mode": "Режим бюджета на 1 сетку: 'reinvest_risk_parity_grid' | 'risk_parity_grid' | 'reinvest' | 'fixed'",
         "fixed": {
             "notional_usd": 300.0,
             "_desc_notional_usd": "Фиксированный общий бюджет одной сетки в USDT",
@@ -71,14 +78,26 @@
             "_desc_apply_signal_multipliers": "Масштабировать на confidence_multiplier Маркова"
         },
         "risk_parity_grid": {
-            "risk_per_trade_usd": 15.0,
+            "risk_per_trade_usd": 25.0,
             "_desc_risk_per_trade_usd": "Допустимый риск до SL сетки в USDT (при risk_per_trade_equity_pct = null)",
-            "risk_per_trade_equity_pct": 1.5,
-            "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от equity (1.5 = 1.5% от equity до SL сетки — точный паритет с ПРОД/PAPER)",
-            "min_notional_usd": 60.0,
-            "_desc_min_notional_usd": "Нижний защитный порог бюджета сетки в USDT (60.0 USD — паритет с ПРОД/PAPER)",
+            "risk_per_trade_equity_pct": 2.5,
+            "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от equity (2.5 = 2.5% от equity до SL сетки)",
+            "min_notional_usd": 100.0,
+            "_desc_min_notional_usd": "Нижний защитный порог бюджета сетки в USDT",
             "max_notional_usd": 1000000.0,
-            "_desc_max_notional_usd": "Верхний потолок бюджета одной сетки в USDT (без искусственного потолка — паритет с ПРОД/PAPER)",
+            "_desc_max_notional_usd": "Верхний потолок бюджета одной сетки в USDT",
+            "apply_signal_multipliers": true,
+            "_desc_apply_signal_multipliers": "Масштабировать на confidence_multiplier Маркова"
+        },
+        "reinvest_risk_parity_grid": {
+            "risk_per_trade_usd": 25.0,
+            "_desc_risk_per_trade_usd": "Базовый риск до SL на start_balance_usd (25.0 = $25 при $1,000)",
+            "risk_per_trade_equity_pct": 2.5,
+            "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от equity (2.5 = 2.5% — точный паритет с ПРОД/PAPER S3)",
+            "min_notional_usd": 100.0,
+            "_desc_min_notional_usd": "Базовый минимум бюджета при start_balance_usd ($100, в ETH/LINK/BCH = $350)",
+            "max_notional_usd": 1000.0,
+            "_desc_max_notional_usd": "Базовый потолок бюджета при start_balance_usd ($1,000), масштабируется по equity / start_balance_usd",
             "apply_signal_multipliers": true,
             "_desc_apply_signal_multipliers": "Масштабировать на confidence_multiplier Маркова"
         }
@@ -86,7 +105,7 @@
     "passports": [
         "atr_grid_5x30_curpx_r3d.json"
     ],
-    "_desc_symbols": "Пул из 20 ликвидных $5 minNotional монет: 11 ядра Tier-1 (ETHUSDT, LINKUSDT, BCHUSDT с $20 minNotional удалены для $1,000 депо) + 9 каузальных $5 Tier-2",
+    "_desc_symbols": "Пул Tier-1 (14 монет, победитель S3 против 23C): включая ETHUSDT, LINKUSDT, BCHUSDT (с CFG/sizing/symbols/*.json min_notional_usd=350.0)",
     "symbols": [
         "ADAUSDT",
         "SOLUSDT",
@@ -97,16 +116,10 @@
         "SUIUSDT",
         "UNIUSDT",
         "XRPUSDT",
+        "BCHUSDT",
         "BNBUSDT",
-        "XLMUSDT",
-        "1000PEPEUSDT",
-        "ENAUSDT",
-        "WLDUSDT",
-        "NEARUSDT",
-        "ARBUSDT",
-        "DOTUSDT",
-        "FILUSDT",
-        "AAVEUSDT",
-        "ONDOUSDT"
+        "ETHUSDT",
+        "LINKUSDT",
+        "XLMUSDT"
     ]
 }

@@ -42,7 +42,14 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
         base = StrictConfigLoader.load_strategy_passport(
             STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "s1", self.slot_cfg
         )
-        kw = {"sl_atr_mult": 2.0, "tp_atr_mult": 4.0, "target_step_ratio": 0.01, "max_sl_span_ratio": 0.15}
+        kw = {
+            "sl_atr_mult": 2.0,
+            "tp_atr_mult": 4.0,
+            "target_step_ratio": 0.01,
+            "min_step_ratio": 0.01,
+            "max_step_ratio": 0.02,
+            "max_sl_span_ratio": 0.15,
+        }
         kw.update(grid_overrides)
         return dataclasses.replace(base, grid=dataclasses.replace(base.grid, **kw))
 
@@ -199,9 +206,9 @@ class TestAtrGridBuilderAndRebuilder(unittest.TestCase):
         self.assertAlmostEqual(n_start, 1000.0, places=4)
         self.assertAlmostEqual(n_15k, 15000.0, places=4)
 
-        # При просадке до $500 и широком SL (unit_loss=0.50 -> raw $15) clamp min сжимается с $60 до $30
+        # При просадке до $500 и широком SL (unit_loss=0.50 -> raw $25) clamp min сжимается с $100 до $50
         n_dd = sizer.compute_grid_notional_usd(500.0, 1.0, 100.0, 50.0, 1.0, [])
-        self.assertAlmostEqual(n_dd, 30.0, places=4)
+        self.assertAlmostEqual(n_dd, 50.0, places=4)
 
         # Строгий отказ без положительного start_balance_usd
         with self.assertRaises(ValueError):

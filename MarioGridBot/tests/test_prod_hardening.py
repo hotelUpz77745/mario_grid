@@ -163,12 +163,16 @@ class TestProductionHardening(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(ex.open_orders.keys()), orders_after_fill)
             self.assertEqual(st.cur_grid_index, anchor - 1)
 
-            # 3. После восстановления REST следующий реконсайл аккуратно долечивает ровно 1 контр-ордер
+            # 3. После восстановления REST следующий реконсайл аккуратно долечивает контр-ордер (и L0 при сдвиге окна N=5)
             ex.fail_fetch_open_orders = False
             stats2 = await recon.reconcile_all()
-            self.assertEqual(stats2["healed_orders_placed"], 1)
+            expected_placed = 2 if anchor > 5 else 1
+            self.assertEqual(stats2["healed_orders_placed"], expected_placed)
             self.assertEqual(st.levels[anchor].order_side, "SELL")
             self.assertEqual(st.levels[anchor].status, "OPEN")
+            if anchor > 5:
+                self.assertEqual(st.levels[0].order_side, "BUY")
+                self.assertEqual(st.levels[0].status, "OPEN")
 
     async def test_failed_liquidation_retries_and_keeps_state_active_until_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -426,9 +426,14 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
             # Дыра на SOLUSDT LONG (anchor_idx) вылечена строго на сохранённой цене без пересборки сетки!
             st2 = fsm2.states["SOLUSDT"]["LONG"]
             self.assertEqual(st2.cur_grid_index, anchor_idx - 1)
-            self.assertEqual(stats["healed_orders_placed"], 1)
+            # 1 контр-ордер SELL на anchor_idx + сдвиг нижнего края 5-ордерного окна BUY (если L0 был вне окна)
+            expected_placed = 2 if anchor_idx > 5 else 1
+            self.assertEqual(stats["healed_orders_placed"], expected_placed)
             self.assertEqual(st2.levels[anchor_idx].order_side, "SELL")
             self.assertEqual(st2.levels[anchor_idx].status, "OPEN")
+            if anchor_idx > 5:
+                self.assertEqual(st2.levels[0].order_side, "BUY")
+                self.assertEqual(st2.levels[0].status, "OPEN")
             self.assertAlmostEqual(st2.levels[anchor_idx].price, st1.levels[anchor_idx].price, places=6)
 
     async def test_external_close_idempotent_analytics(self) -> None:

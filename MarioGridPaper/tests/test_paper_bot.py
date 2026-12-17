@@ -235,9 +235,13 @@ class TestMarioGridPaperBot(unittest.IsolatedAsyncioTestCase):
 
             st2 = fsm2.states["SOLUSDT"]["LONG"]
             self.assertEqual(st2.cur_grid_index, anchor - 1)
-            self.assertEqual(stats["healed_orders_placed"], 1)
+            expected_placed = 2 if anchor > 5 else 1
+            self.assertEqual(stats["healed_orders_placed"], expected_placed)
             self.assertEqual(st2.levels[anchor].order_side, "SELL")
             self.assertEqual(st2.levels[anchor].status, "OPEN")
+            if anchor > 5:
+                self.assertEqual(st2.levels[0].order_side, "BUY")
+                self.assertEqual(st2.levels[0].status, "OPEN")
             self.assertAlmostEqual(st2.levels[anchor].price, st1.levels[anchor].price, places=6)
 
     async def test_marketable_unload_limit_fills_immediately_without_deadlock(self) -> None:

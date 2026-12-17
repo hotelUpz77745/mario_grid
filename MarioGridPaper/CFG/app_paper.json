@@ -27,6 +27,7 @@
     },
     "paths": {
         "strategies_dir": "../MarioGridBot/CFG/strategies",
+        "sizing_dir": "CFG/sizing",
         "runtime_dir": "CFG/runtime",
         "broker_dir": "CFG/paper_broker",
         "logs_dir": "logs",
@@ -156,9 +157,17 @@
             "_desc_start_balance_usd": "Стартовый расчётный капитал бумажного слота в USDT (1000.0 = 1000 USDT)",
             "max_open_grids": 10,
             "_desc_max_open_grids": "Максимум одновременно активных бумажных сеток (считает стороны: LONG и SHORT = 2 сетки)",
+            "per_symbol_sizing": {
+                "enabled": true,
+                "_desc_enabled": "true = однократно бутстрапить и читать индивидуальный блок sizing для каждой монеты из CFG/sizing/symbols/{SYMBOL}.json",
+                "template_file": "template.json",
+                "_desc_template_file": "Шаблон блока sizing внутри paths.sizing_dir",
+                "symbols_dir": "symbols",
+                "_desc_symbols_dir": "Папка пер-монетных JSON-файлов внутри paths.sizing_dir (существующие файлы никогда не перезаписываются)"
+            },
             "sizing": {
-                "mode": "risk_parity_grid",
-                "_desc_mode": "Режим бюджета на 1 сетку: 'fixed' | 'reinvest' | 'risk_parity_grid' | 'reinvest_risk_parity_grid'",
+                "mode": "reinvest_risk_parity_grid",
+                "_desc_mode": "Базовый шаблон режима бюджета (при per_symbol_sizing.enabled=true каждая монета загружает свой CFG/sizing/symbols/{SYMBOL}.json): 'reinvest_risk_parity_grid' | 'risk_parity_grid' | 'reinvest' | 'fixed'",
                 "fixed": {
                     "notional_usd": 300.0,
                     "_desc_notional_usd": "Фиксированный общий номинальный бюджет одной сетки в USDT",
@@ -172,31 +181,31 @@
                     "_desc_apply_signal_multipliers": "true = умножать базовый бюджет на confidence_multiplier Маркова"
                 },
                 "risk_parity_grid": {
-                    "risk_per_trade_usd": 15.0,
-                    "_desc_risk_per_trade_usd": "Фоллбек фиксированного риска до SL в USDT при полном наборе закупочной зоны (15.0 = 15 USDT; работает когда risk_per_trade_equity_pct = null)",
-                    "risk_per_trade_equity_pct": 1.5,
-                    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от equity (1.5 = 1.5% -> $15 на $1,000; 5Y чемпион T1_14_RP15_nocap_c10 ADR-016/018: $29,223.54, DD 43.46%, GeomC 2.16, PF 1.68)",
-                    "min_notional_usd": 60.0,
-                    "_desc_min_notional_usd": "Минимальный защитный номинал 1 сетки в USDT (60.0 = 60 USDT; защищает от перегруза риска на просадке)",
+                    "risk_per_trade_usd": 25.0,
+                    "_desc_risk_per_trade_usd": "Фоллбек фиксированного риска до SL в USDT при полном наборе закупочной зоны (25.0 = 25 USDT)",
+                    "risk_per_trade_equity_pct": 2.5,
+                    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от equity (2.5 = 2.5% -> $25 на $1,000; паритет с Mario)",
+                    "min_notional_usd": 100.0,
+                    "_desc_min_notional_usd": "Минимальный защитный номинал 1 сетки в USDT (100.0 = 100 USDT; для ETH/LINK/BCH = 350.0)",
                     "max_notional_usd": 1000000.0,
-                    "_desc_max_notional_usd": "Верхний потолок номинала 1 сетки в USDT (1000000.0 = без искусственного $1k потолка, мешающего росту в OOS)",
+                    "_desc_max_notional_usd": "Верхний потолок номинала 1 сетки в USDT",
                     "apply_signal_multipliers": true,
                     "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
                 },
                 "reinvest_risk_parity_grid": {
-                    "risk_per_trade_usd": 15.0,
-                    "_desc_risk_per_trade_usd": "Базовый риск до SL на start_balance_usd (масштабируется по equity/start_balance_usd при risk_per_trade_equity_pct = null)",
-                    "risk_per_trade_equity_pct": 1.5,
-                    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от текущего equity (1.5 = 1.5%)",
-                    "min_notional_usd": 60.0,
-                    "_desc_min_notional_usd": "Базовый минимум номинала ($60 на $1,000), масштабируется пропорционально equity / start_balance_usd",
+                    "risk_per_trade_usd": 25.0,
+                    "_desc_risk_per_trade_usd": "Базовый риск до SL на start_balance_usd (25.0 = $25 при $1,000)",
+                    "risk_per_trade_equity_pct": 2.5,
+                    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от текущего equity (2.5 = 2.5% -> чемпион S3 5Y $78,457.16, DD 39.1%, PF 1.92)",
+                    "min_notional_usd": 100.0,
+                    "_desc_min_notional_usd": "Базовый минимум номинала ($100 на $1,000; в ETH/LINK/BCH = $350), масштабируется по equity / start_balance_usd",
                     "max_notional_usd": 1000.0,
-                    "_desc_max_notional_usd": "Базовый потолок номинала ($1,000 на $1,000), масштабируется пропорционально equity / start_balance_usd",
+                    "_desc_max_notional_usd": "Базовый потолок номинала ($1,000 на $1,000), масштабируется по equity / start_balance_usd",
                     "apply_signal_multipliers": true,
                     "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
                 }
             },
-            "_desc_symbols": "Пул из 20 ликвидных $5 minNotional монет: 11 ядра Tier-1 (ETHUSDT, LINKUSDT, BCHUSDT с $20 minNotional удалены под капитал $1,000 до переезда на $50+) + 9 каузальных $5 Tier-2 (без $20 LTCUSDT/ETCUSDT)",
+            "_desc_symbols": "Пул Tier-1 (14 монет, победитель 5Y+6M S3 против 23C): возвращены ETHUSDT, LINKUSDT и BCHUSDT с усиленным min_notional_usd=350.0 в CFG/sizing/symbols/*.json",
             "symbols": [
                 "ADAUSDT",
                 "SOLUSDT",
@@ -207,17 +216,11 @@
                 "SUIUSDT",
                 "UNIUSDT",
                 "XRPUSDT",
+                "BCHUSDT",
                 "BNBUSDT",
-                "XLMUSDT",
-                "1000PEPEUSDT",
-                "ENAUSDT",
-                "WLDUSDT",
-                "NEARUSDT",
-                "ARBUSDT",
-                "DOTUSDT",
-                "FILUSDT",
-                "AAVEUSDT",
-                "ONDOUSDT"
+                "ETHUSDT",
+                "LINKUSDT",
+                "XLMUSDT"
             ]
         },
         "markov_grid_paper_tier2": {
@@ -233,6 +236,12 @@
             "_desc_start_balance_usd": "Стартовый расчётный капитал Tier-2 бумажного слота в USDT",
             "max_open_grids": 10,
             "_desc_max_open_grids": "Максимум одновременно активных бумажных сеток Tier-2 слота",
+            "per_symbol_sizing": {
+                "enabled": false,
+                "_desc_enabled": "false = изолированный слот Tier-2 читает свой собственный sizing (RP 1.2%)",
+                "template_file": "template.json",
+                "symbols_dir": "symbols"
+            },
             "sizing": {
                 "mode": "risk_parity_grid",
                 "_desc_mode": "Режим бюджета на 1 сетку: 'fixed' | 'reinvest' | 'risk_parity_grid' | 'reinvest_risk_parity_grid'",

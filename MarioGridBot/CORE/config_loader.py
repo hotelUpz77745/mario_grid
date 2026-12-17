@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -140,6 +140,23 @@ class UserDataStreamConfig:
             receive_timeout_sec=float(raw["receive_timeout_sec"]),
             reconnect_delay_sec=float(raw["reconnect_delay_sec"]),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class PerSymbolSizingConfig:
+    """Параметры субдомена пер-монетного сайзинга (CFG/sizing/template.json + symbols/*.json)."""
+
+    enabled: bool
+    template_file: str
+    symbols_dir: str
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "PerSymbolSizingConfig":
+        t_file = str(raw["template_file"]).strip()
+        s_dir = str(raw["symbols_dir"]).strip()
+        if not t_file or not s_dir:
+            raise ValueError("per_symbol_sizing.template_file and symbols_dir must be non-empty")
+        return cls(enabled=bool(raw["enabled"]), template_file=t_file, symbols_dir=s_dir)
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,6 +470,12 @@ class StrategyPassport:
     market_sentinel: MarketSentinelConfig
     portfolio_risk: PortfolioRiskConfig
     grid: GridConfig
+    per_symbol_sizing: Optional[PerSymbolSizingConfig] = None
+    symbol_sizing: Dict[str, SizingConfig] = field(default_factory=dict)
+
+    def resolve_sizing(self, symbol: str) -> SizingConfig:
+        sym_u = str(symbol).upper().strip()
+        return self.symbol_sizing[sym_u] if sym_u in self.symbol_sizing else self.sizing
 
 
 class StrictConfigLoader:
@@ -471,25 +494,30 @@ class StrictConfigLoader:
         passport_path: Path,
         slot_id: str,
         slot_cfg: Dict[str, Any],
+        symbol_sizing: Optional[Dict[str, SizingConfig]] = None,
     ) -> StrategyPassport:
         raw = cls.read_json(passport_path)
         syms = tuple(str(s).upper().strip() for s in slot_cfg["symbols"] if str(s).strip())
         if not syms:
             raise ValueError(f"Slot '{slot_id}' has empty symbols list")
+        sb = float(slot_cfg["start_balance_usd"])
+        per_cfg = PerSymbolSizingConfig.from_dict(slot_cfg["per_symbol_sizing"])
         return StrategyPassport(
             slot_id=str(slot_id),
             strategy_id=str(raw["strategy_id"]),
             symbols=syms,
             api_key_name=str(slot_cfg["api_key_name"]).strip(),
             api_secret_name=str(slot_cfg["api_secret_name"]).strip(),
-            start_balance_usd=float(slot_cfg["start_balance_usd"]),
+            start_balance_usd=sb,
             max_open_grids=int(slot_cfg["max_open_grids"]),
             hedge_mode=bool(raw["hedge_mode"]),
-            sizing=SizingConfig.from_dict(slot_cfg["sizing"], start_balance_usd=float(slot_cfg["start_balance_usd"])),
+            sizing=SizingConfig.from_dict(slot_cfg["sizing"], start_balance_usd=sb),
             markov=MarkovConfig.from_dict(raw["markov"]),
             market_sentinel=MarketSentinelConfig.from_dict(raw["market_sentinel"]),
             portfolio_risk=PortfolioRiskConfig.from_dict(raw["portfolio_risk"]),
             grid=GridConfig.from_dict(raw["grid"]),
+            per_symbol_sizing=per_cfg,
+            symbol_sizing=dict(symbol_sizing) if symbol_sizing else {},
         )
 
     @classmethod

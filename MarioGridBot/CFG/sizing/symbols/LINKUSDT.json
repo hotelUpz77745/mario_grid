@@ -1,0 +1,42 @@
+{
+  "_symbol": "LINKUSDT",
+  "_role": "Индивидуальный блок sizing для LINKUSDT (LONG и SHORT, биржевой minNotional=$20 -> базовый минимум $350 на $1,000, S3 чемпион $78,457); правится вручную, повторно не перезаписывается",
+  "mode": "reinvest_risk_parity_grid",
+  "_desc_mode": "Базовый шаблон режима бюджета (при per_symbol_sizing.enabled=true каждая монета загружает свой CFG/sizing/symbols/{SYMBOL}.json): 'reinvest_risk_parity_grid' | 'risk_parity_grid' | 'reinvest' | 'fixed'",
+  "fixed": {
+    "notional_usd": 350.0,
+    "_desc_notional_usd": "Фиксированный общий номинальный бюджет одной сетки в USDT (350.0 = 350 USDT для LINKUSDT под minNotional=$20)",
+    "apply_signal_multipliers": true,
+    "_desc_apply_signal_multipliers": "true = умножать базовый бюджет на confidence_multiplier Маркова; false = строго notional_usd"
+  },
+  "reinvest": {
+    "notional_equity_pct": 35.0,
+    "_desc_notional_equity_pct": "Общий номинальный бюджет 1 сетки в процентах от текущего equity (35.0 = 35% -> $350 при $1,000)",
+    "apply_signal_multipliers": true,
+    "_desc_apply_signal_multipliers": "true = умножать базовый бюджет на confidence_multiplier Маркова"
+  },
+  "risk_parity_grid": {
+    "risk_per_trade_usd": 25.0,
+    "_desc_risk_per_trade_usd": "Фоллбек фиксированного риска до SL в USDT при полном наборе закупочной зоны (25.0 = 25 USDT)",
+    "risk_per_trade_equity_pct": 2.5,
+    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от equity (2.5 = 2.5% -> $25 на $1,000)",
+    "min_notional_usd": 350.0,
+    "_desc_min_notional_usd": "Индивидуальный минимум номинала для LINKUSDT (350.0 USDT, чтобы 5x30 ATR-сетка давала плотные уровни >= $20 minNotional)",
+    "max_notional_usd": 1000000.0,
+    "_desc_max_notional_usd": "Верхний потолок номинала 1 сетки в USDT",
+    "apply_signal_multipliers": true,
+    "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
+  },
+  "reinvest_risk_parity_grid": {
+    "risk_per_trade_usd": 25.0,
+    "_desc_risk_per_trade_usd": "Базовый риск до SL на start_balance_usd (25.0 = $25 при $1,000)",
+    "risk_per_trade_equity_pct": 2.5,
+    "_desc_risk_per_trade_equity_pct": "Автореинвест риска в % от текущего equity (2.5 = 2.5% -> чемпион S3 5Y $78,457.16, DD 39.1%, PF 1.92)",
+    "min_notional_usd": 350.0,
+    "_desc_min_notional_usd": "Базовый минимум номинала LINKUSDT при start_balance_usd ($350 на $1,000 под minNotional=$20), масштабируется по equity / start_balance_usd",
+    "max_notional_usd": 1000.0,
+    "_desc_max_notional_usd": "Базовый потолок номинала сетки при start_balance_usd ($1,000 на $1,000), масштабируется пропорционально equity / start_balance_usd",
+    "apply_signal_multipliers": true,
+    "_desc_apply_signal_multipliers": "true = умножать бюджет сетки на confidence_multiplier Маркова"
+  }
+}
