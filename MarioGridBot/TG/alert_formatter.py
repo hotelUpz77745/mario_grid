@@ -214,15 +214,13 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                     else ""
                 )
                 peel_net_s = f"${0.0 if abs(g.peel_realized_net_usd) < 0.005 else g.peel_realized_net_usd:+.2f}"
-                real_net_s = f"${0.0 if abs(g.realized_grid_net_usd) < 0.005 else g.realized_grid_net_usd:+.2f}"
-                unr_s = f"${0.0 if abs(g.unrealized_pnl_usd) < 0.005 else g.unrealized_pnl_usd:+.2f}"
                 sum_s = f"${0.0 if abs(sum_pnl) < 0.005 else sum_pnl:+.2f}"
                 lines.append(
                     f"{emoji} <code>{g.symbol}</code> {g.side}: "
                     f"L<code>{g.cur_grid_index}/{tot}</code> | {lim_str}"
                     f"[<code>{lo_s}..{hi_s}</code>] SL=<code>{sl_s}</code> | "
                     f"добор=<code>{acc}</code> | fills=<b>{g.peels_count}</b>{peel_avg_s} | "
-                    f"Сеткой=<b>{peel_net_s}</b> | Поза=<b>{sum_s}</b> (Реал <code>{real_net_s}</code> / Float <code>{unr_s}</code>)"
+                    f"Сеткой=<b>{peel_net_s}</b> | Тотал позы=<b>{sum_s}</b>"
                 )
     if snap.is_paused:
         lines.append("")

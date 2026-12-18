@@ -101,15 +101,16 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         if (closed_peels > 0 and open_peels > 0)
         else ""
     )
+    cur_dd_usd = max(0.0, peak_eq - cur_eq)
+    cur_dd_pct = (cur_dd_usd / peak_eq) * 100.0 if peak_eq > 0.0 else 0.0
     return (
         f"📊 <b>MarioGrid Analytics</b> (<code>{state['slot_id']}</code>)\n"
         f"Паспорт: <code>{state['strategy_id']}</code>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"Старт: <code>${start_b:,.2f}</code> → Equity: <b>${cur_eq:,.2f}</b>\n"
         f"Net PnL (Тотал): <b>{_fmt_usd_signed(state['net_pnl_usd'], True)}</b> (<b>{state['roi_pct']:+.2f}%</b>)\n"
-        f"[Real закр.: <code>{_fmt_usd_signed(state['realized_pnl_usd'])}</code> | Реал акт.: <code>{_fmt_usd_signed(open_grid_real)}</code> | Float: <code>{_fmt_usd_signed(state['unrealized_pnl_usd'])}</code>{entry_fee_tag}]\n"
         f"🏆 ATH: <code>${peak_eq:,.2f}</code> (<code>{peak_roi:+.2f}%</code>) | MinEq: <code>${state['min_equity_usd']:,.2f}</code>\n"
-        f"MaxDD: <code>{state['max_drawdown_pct']:.2f}%</code> (<code>${state['max_drawdown_usd']:,.2f}</code>)\n"
+        f"Тек. просадка (DD): <code>{cur_dd_pct:.2f}%</code> (<code>${cur_dd_usd:,.2f}</code>) | MaxDD: <code>{state['max_drawdown_pct']:.2f}%</code> (<code>${state['max_drawdown_usd']:,.2f}</code>)\n"
         f"Циклов: <b>{state['cycles_total']}</b> | WR: <b>{state['winrate_pct']:.1f}%</b> | PF: <b>{state['profit_factor']:.2f}</b>\n"
         f"Ping-Pong: {fills_hdr}\n"
         f"Сеткой (Σ профит): <b>{_fmt_usd_signed(tot_peel_net)}</b>{grid_split_tag}{avg_peel_tag}\n"
@@ -159,8 +160,8 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
                 f"{cap_block}"
                 f"  Диапазон: <code>{_fmt_num(g['lower_price'])} .. {_fmt_num(g['upper_price'])}</code> | SL: <code>{_fmt_num(g['stop_loss_price'])}</code>\n"
                 f"{step_line}"
-                f"  Ping-Pong: добор: <code>{acc}</code> | fills: <b>{peels}</b> | Сеткой: <b>{_fmt_usd_signed(peel_net)}</b>{peel_s}\n"
-                f"  Поза (PnL): Реал <code>{_fmt_usd_signed(real_net)}</code> | Float <code>{_fmt_usd_signed(unr_v)}</code> | Тотал: <b>{_fmt_usd_signed(tot_v)}</b>"
+                f"  Ping-Pong: добор: <code>{acc}</code> | fills: <b>{peels}</b>{peel_s}\n"
+                f"  Сеткой: <b>{_fmt_usd_signed(peel_net)}</b> | Тотал позы: <b>{_fmt_usd_signed(tot_v)}</b>"
             )
 
     per_side = state.get("per_side") or {}

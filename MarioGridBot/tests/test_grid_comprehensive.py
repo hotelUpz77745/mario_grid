@@ -394,10 +394,16 @@ class TestGridComprehensiveV2(unittest.IsolatedAsyncioTestCase):
             cards = format_active_grids_html(an.state)
             dash = format_analytics_dashboard_html(an.state)
             self.assertIn("Сеткой: <b>$+", cards)
-            self.assertIn("Поза (PnL): Реал <code>$-", cards)
-            self.assertIn("Тотал: <b>$-", cards)
+            self.assertNotIn("Поза (PnL):", cards)
+            self.assertNotIn("Реал", cards)
+            self.assertNotIn("Float", cards)
+            self.assertIn("Тотал позы: <b>$-", cards)
             self.assertIn("Сеткой (Σ профит): <b>$+", dash)
             self.assertIn("Net PnL (Тотал):", dash)
+            self.assertIn("Тек. просадка (DD):", dash)
+            self.assertNotIn("Real закр.:", dash)
+            self.assertNotIn("Реал акт.:", dash)
+            self.assertNotIn("Float:", dash)
 
         # Проверка легаси-миграции уже работающей на сервере позиции без поля ping_pong_pnl_v2
         raw_legacy = st.to_dict()
