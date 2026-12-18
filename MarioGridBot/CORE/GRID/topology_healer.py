@@ -108,6 +108,8 @@ def build_active_grid_brief(
         peel_realized_net_usd=round(float(state.peel_realized_net_usd), 4),
         avg_peel_usd=round(state.avg_peel_usd(), 4),
         avg_peel_pct=round(state.avg_peel_pct(), 3),
+        entry_fee_usd=round(float(state.entry_fee_usd or 0.0), 4),
+        accrued_funding_usd=round(float(state.accrued_funding_usd or 0.0), 4),
     )
 
 

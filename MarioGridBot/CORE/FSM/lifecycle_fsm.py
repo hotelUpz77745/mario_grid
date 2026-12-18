@@ -70,14 +70,10 @@ class PositionLifecycleFSM:
         self.grid_builder = grid_builder
         self.grid_validator = grid_validator
         self.healer = topology_healer
-        self.rebuilder = grid_rebuilder or GridRangeRebuilder(
-            passport.grid, spec_manager, grid_validator.min_notional_safety_ratio, qty_zero_epsilon
-        )
+        self.rebuilder = grid_rebuilder or GridRangeRebuilder(passport.grid, spec_manager, grid_validator.min_notional_safety_ratio, qty_zero_epsilon)
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self.executor = GridOrderExecutor(
-            broker,
-            clock_ms=self._clock_ms,
-            placement_cfg=order_placement_cfg,
+            broker, clock_ms=self._clock_ms, placement_cfg=order_placement_cfg,
             max_active_limit_orders_per_side=passport.grid.max_active_limit_orders_per_side,
             rebuy_on_unload_fill=passport.grid.rebuy_on_unload_fill,
         )
@@ -100,11 +96,7 @@ class PositionLifecycleFSM:
         self._symbol_locks: Dict[str, asyncio.Lock] = {s: asyncio.Lock() for s in passport.symbols}
         self._finalized_cycle_ids: set[str] = set()
         self._last_pos_event_ms: Dict[tuple[str, SideType], int] = {}
-        self.finalizer = CycleFinalizer(
-            passport.slot_id, broker, income_collector, qty_zero_epsilon, taker_fee_rate,
-            passport.grid.mode, passport.grid.atr_cap_mode, spec_manager,
-            liquidation_retry_delay_sec=liquidation_retry_delay_sec, clock_ms=self._clock_ms,
-        )
+        self.finalizer = CycleFinalizer(passport.slot_id, broker, income_collector, qty_zero_epsilon, taker_fee_rate, passport.grid.mode, passport.grid.atr_cap_mode, spec_manager, liquidation_retry_delay_sec=liquidation_retry_delay_sec, clock_ms=self._clock_ms)
 
     def _lock(self, symbol: str) -> asyncio.Lock:
         sym = symbol.upper().strip()
@@ -140,9 +132,28 @@ class PositionLifecycleFSM:
             for sym, p in self.states.items() for st in p.values()
         )
 
+    def calc_open_funding_usd(self) -> float:
+        """Суммарный накопленный 8h funding по открытым активным сеткам."""
+        return sum(float(st.accrued_funding_usd or 0.0) for st in self.get_active_states())
+
     def get_equity_usd(self) -> float:
         entry_fees = sum(float(st.entry_fee_usd or 0.0) for st in self.get_active_states())
-        return max(0.0, self.realized_balance_usd + self.calc_open_realized_net_pnl_usd() + self.calc_unrealized_pnl_usd() - entry_fees)
+        open_fund = self.calc_open_funding_usd()
+        return max(0.0, self.realized_balance_usd + self.calc_open_realized_net_pnl_usd() + self.calc_unrealized_pnl_usd() - entry_fees + open_fund)
+
+    async def update_open_funding_usd(self, symbol: str, side: SideType, funding_usd: float) -> bool:
+        """Синхронизирует накопленный фандинг открытой стороны (PAPER/PROD) под per-symbol lock."""
+        sym = symbol.upper().strip()
+        if sym not in self.states or side not in self.states[sym]:
+            return False
+        val = round(float(funding_usd), 6)
+        async with self._lock(sym):
+            st = self.states[sym][side]
+            if st.lifecycle == PositionLifecycleState.IDLE or abs(float(st.accrued_funding_usd) - val) <= 1e-6:
+                return False
+            st.accrued_funding_usd = val
+            self._persist(sym)
+            return True
 
     def _persist(self, symbol: str) -> None:
         sym = symbol.upper().strip()
@@ -351,11 +362,7 @@ class PositionLifecycleFSM:
                 self.analytics.update_active_grids(self.get_active_states(), self.last_prices, self.get_equity_usd())
                 self.analytics.flush()
             log_grid_opened(self.logger, state, active_bp, placed)
-            self._emit_event(GridOpenedEvent(
-                self.passport.slot_id, sym, side, active_bp.grid_mode, active_bp.atr_cap_mode, fill_px, fill_qty,
-                active_bp.allocated_notional_usd, active_bp.lower_price, active_bp.upper_price,
-                active_bp.stop_loss_price, active_bp.anchor_index, len(state.levels), placed,
-            ))
+            self._emit_event(GridOpenedEvent(self.passport.slot_id, sym, side, active_bp.grid_mode, active_bp.atr_cap_mode, fill_px, fill_qty, active_bp.allocated_notional_usd, active_bp.lower_price, active_bp.upper_price, active_bp.stop_loss_price, active_bp.anchor_index, len(state.levels), placed))
             return True
 
     async def maybe_rebuild_grids(

@@ -238,8 +238,8 @@ class CycleFinalizer:
             )
             gross_pnl = state.realized_grid_pnl_usd + close_gross
             fees_usd = state.entry_fee_usd + state.accrued_fees_usd + (exit_price * rem_qty) * self.taker_fee_rate
-            funding_usd = 0.0
-            net_pnl = gross_pnl - fees_usd
+            funding_usd = float(state.accrued_funding_usd or 0.0)
+            net_pnl = gross_pnl - fees_usd + funding_usd
 
         return CycleRecord(
             cycle_id=cycle_id,

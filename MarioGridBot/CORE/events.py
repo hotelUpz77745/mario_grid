@@ -147,6 +147,8 @@ class ActiveGridBrief:
     peel_realized_net_usd: float = 0.0
     avg_peel_usd: float = 0.0
     avg_peel_pct: float = 0.0
+    entry_fee_usd: float = 0.0
+    accrued_funding_usd: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

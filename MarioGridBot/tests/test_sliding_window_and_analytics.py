@@ -382,6 +382,65 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
             legacy_an.pop("open_peels_total")
             self.assertIn("Ping-Pong:", format_analytics_dashboard_html(legacy_an))
 
+    async def test_open_fees_and_open_funding_display_before_cycle_close_without_double_count(self) -> None:
+        """Пока открыты сетки (Циклов: 0), Комиссии и Funding отображаются в дашборде и не дублируются при закрытии."""
+        with tempfile.TemporaryDirectory() as td:
+            app_cfg = StrictConfigLoader.read_json(APP_CFG_PATH)
+            slot_cfg = dict(app_cfg["active_strategies"]["markov_grid_main"])
+            slot_cfg["symbols"] = ["SOLUSDT"]
+            passport = StrictConfigLoader.load_strategy_passport(
+                STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json", "open_fee_fund", slot_cfg
+            )
+            specs = SpecManager(
+                specs_cfg={"SOLUSDT": {"tick_size": "0.01", "step_size": "0.01", "min_qty": "0.01", "min_notional_usd": 5.0}}
+            )
+            ex = MockBinanceExchange()
+            an_store = JsonCsvAnalyticsStore("open_fee_fund", Path(td) / "analytics", 300, 30.0)
+            analytics = GridAnalyticsManager("open_fee_fund", passport.strategy_id, 1000.0, ["SOLUSDT"], an_store, 0.0)
+            fsm = PositionLifecycleFSM(
+                passport=passport, broker=ex, spec_manager=specs,
+                runtime_store=RuntimeStateStore(Path(td) / "rt"),
+                grid_builder=GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
+                grid_validator=GridValidator(specs, 0.05),
+                topology_healer=GridTopologyHealer(specs, True, 0.05, 1e-8, max_active_limit_orders_per_side=5),
+                analytics=analytics, qty_zero_epsilon=1e-8, taker_fee_rate=0.0005,
+                order_placement_cfg=OrderPlacementConfig.instant(),
+            )
+            fsm.set_trading_enabled(True)
+            fsm.on_price_tick("SOLUSDT", 100.0)
+            sig = MarkovSignalEvent("SOLUSDT", "SHORT", 1_700_000_000_000, 100.0, "BEAR", -0.5, 0.85, 1.0, 2.0, 0.35)
+            await fsm.handle_markov_signal(sig, [])
+
+            st = fsm.states["SOLUSDT"]["SHORT"]
+            self.assertGreater(st.entry_fee_usd, 0.02)
+            self.assertTrue(await fsm.update_open_funding_usd("SOLUSDT", "SHORT", 0.42))
+            analytics.update_active_grids(fsm.get_active_states(), fsm.last_prices, fsm.get_equity_usd())
+
+            self.assertAlmostEqual(
+                fsm.get_equity_usd(),
+                1000.0 + st.realized_grid_net_pnl_usd() + st.unrealized_pnl_usd(100.0) - st.entry_fee_usd + 0.42,
+                places=5,
+            )
+            dash = format_analytics_dashboard_html(analytics.state)
+            cards = format_active_grids_html(analytics.state)
+            self.assertIn("Циклов: <b>0</b>", dash)
+            self.assertNotIn("Комиссии: <code>-$0.00</code>", dash)
+            self.assertIn("Funding: <code>$+0.42</code>", dash)
+            expected_coin_tot = round(st.realized_grid_net_pnl_usd() + st.unrealized_pnl_usd(100.0) - st.entry_fee_usd + 0.42, 2)
+            self.assertIn(f"Тотал позы: <b>${expected_coin_tot:+.2f}</b>", cards)
+
+            # Закрытие по STOP_LOSS переносит комиссии и фандинг в closed без двойного учёта
+            assert st.stop_loss_price is not None
+            ex.prices["SOLUSDT"] = st.stop_loss_price + 0.5
+            fsm.on_price_tick("SOLUSDT", st.stop_loss_price + 0.5)
+            await fsm.check_stop_losses()
+            self.assertEqual(analytics.state["cycles_total"], 1)
+            self.assertAlmostEqual(analytics.state["open_entry_fees_usd"], 0.0, places=6)
+            self.assertAlmostEqual(analytics.state["open_funding_usd_total"], 0.0, places=6)
+            self.assertAlmostEqual(analytics.state["total_funding_usd"], 0.42, places=6)
+            self.assertGreater(analytics.state["total_fees_usd"], 0.04)
+            self.assertAlmostEqual(fsm.get_equity_usd(), fsm.realized_balance_usd, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

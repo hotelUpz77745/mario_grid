@@ -73,9 +73,6 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         if ex_map
         else ""
     )
-    open_grid_real = float(state.get("open_realized_grid_pnl_usd", 0.0))
-    open_entry_fees = float(state.get("open_entry_fees_usd", 0.0))
-    entry_fee_tag = f" | Вход: <code>-${open_entry_fees:.2f}</code>" if open_entry_fees >= 0.005 else ""
     closed_all = int(state["grid_fills_total"])
     open_all = int(state.get("open_grid_fills_total", 0))
     closed_peels = int(state.get("peels_total", 0))
@@ -103,6 +100,8 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
     )
     cur_dd_usd = max(0.0, peak_eq - cur_eq)
     cur_dd_pct = (cur_dd_usd / peak_eq) * 100.0 if peak_eq > 0.0 else 0.0
+    tot_fees = abs(float(state.get("total_fees_usd", 0.0))) + abs(float(state.get("open_entry_fees_usd", 0.0))) + abs(float(state.get("open_accrued_fees_usd", 0.0)))
+    tot_funding = float(state.get("total_funding_usd", 0.0)) + float(state.get("open_funding_usd_total", 0.0))
     return (
         f"📊 <b>MarioGrid Analytics</b> (<code>{state['slot_id']}</code>)\n"
         f"Паспорт: <code>{state['strategy_id']}</code>\n"
@@ -114,7 +113,7 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         f"Циклов: <b>{state['cycles_total']}</b> | WR: <b>{state['winrate_pct']:.1f}%</b> | PF: <b>{state['profit_factor']:.2f}</b>\n"
         f"Ping-Pong: {fills_hdr}\n"
         f"Сеткой (Σ профит): <b>{_fmt_usd_signed(tot_peel_net)}</b>{grid_split_tag}{avg_peel_tag}\n"
-        f"Комиссии: <code>-${abs(state['total_fees_usd']):,.2f}</code> | Funding: <code>{_fmt_usd_signed(state['total_funding_usd'])}</code>\n"
+        f"Комиссии: <code>-${tot_fees:,.2f}</code> | Funding: <code>{_fmt_usd_signed(tot_funding)}</code>\n"
         f"Активных сеток: <b>{open_l + open_s}</b> (<code>{open_l}L / {open_s}S</code>)"
         f"{ex_line}\n"
         f"🕒 <i>Обновлено: {upd_str}</i>"

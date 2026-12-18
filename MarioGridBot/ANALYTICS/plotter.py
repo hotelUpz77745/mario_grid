@@ -33,11 +33,10 @@ def generate_equity_curve(
     st = analytics.state
     start_b = float(st["start_balance_usd"])
     cur_eq = float(st["current_equity_usd"])
-    realized = float(st["realized_pnl_usd"])
-    open_grid_real = float(st.get("open_realized_grid_pnl_usd", 0.0))
-    unrealized = float(st["unrealized_pnl_usd"])
     net_pnl = float(st["net_pnl_usd"])
     roi_pct = float(st["roi_pct"])
+    tot_fees = abs(float(st.get("total_fees_usd", 0.0))) + abs(float(st.get("open_entry_fees_usd", 0.0))) + abs(float(st.get("open_accrued_fees_usd", 0.0)))
+    tot_funding = float(st.get("total_funding_usd", 0.0)) + float(st.get("open_funding_usd_total", 0.0))
     peak_eq = max(float(st["peak_equity_usd"]), cur_eq, start_b)
     min_eq = min(float(st["min_equity_usd"]), cur_eq, start_b)
     max_dd_pct = float(st["max_drawdown_pct"])
@@ -127,13 +126,15 @@ def generate_equity_curve(
         ax1.tick_params(axis="x", rotation=26, labelsize=8.5, colors="#B0BEC5")
         ax1.legend(loc="lower left", facecolor="#161B24", edgecolor="#37474F", fontsize=8.5)
 
+        cur_dd_usd = max(0.0, ath_val - cur_eq)
+        cur_dd_pct = (cur_dd_usd / ath_val) * 100.0 if ath_val > 0.0 else 0.0
         stats_box = (
             f"ИТОГИ MARIOGRID:\n"
             f"• Net PnL (Тотал): {net_pnl:+.2f} USDT ({roi_pct:+.2f}%)\n"
             f"• Сеткой (Σ профит): {peel_profit_total:+.2f} USDT | добор {acc_total} | fills {peels_total}\n"
             f"• ATH: {ath_val:,.2f} USDT ({peak_roi:+.2f}%)\n"
-            f"• MaxDD: {max_dd_pct:.2f}% (-{max_dd_usd:.2f} USDT)\n"
-            f"• Циклов: {cycles_total} (WR {winrate_pct:.1f}%)"
+            f"• Тек. DD / MaxDD: {cur_dd_pct:.2f}% (-{cur_dd_usd:.2f}) / {max_dd_pct:.2f}% (-{max_dd_usd:.2f} USDT)\n"
+            f"• Циклов: {cycles_total} (WR {winrate_pct:.1f}%) | Ком.: -{tot_fees:.2f}$ | Fund: {tot_funding:+.2f}$"
         )
         ax1.text(
             0.015,

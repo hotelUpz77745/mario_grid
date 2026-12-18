@@ -14,21 +14,28 @@ from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["MARIOGRID_SILENT"] = "1"
 
+from MarioGridBot.ANALYTICS.formatters import format_analytics_dashboard_html
+from MarioGridBot.ANALYTICS.grid_analytics import GridAnalyticsManager
 from MarioGridBot.API.BINANCE.rest_client import BinanceFuturesAsyncClient
 from MarioGridBot.API.BINANCE.runtime_sync import refresh_funding_rates, run_exchange_preflight
 from MarioGridBot.API.BINANCE.user_data_stream import BinanceListenKeyManager
 from MarioGridBot.API.BINANCE.ws_price_stream import BinanceHotPriceStream
 from MarioGridBot.CORE.config_loader import (
     BinanceFuturesConfig,
+    OrderPlacementConfig,
     PortfolioRiskConfig,
     StrictConfigLoader,
     WsPriceStreamConfig,
 )
+from MarioGridBot.CORE.FSM.lifecycle_fsm import PositionLifecycleFSM
 from MarioGridBot.CORE.GRID.grid_builder import GridBuilderFactory, GridCapitalSizer
+from MarioGridBot.CORE.GRID.grid_validator import GridValidator
 from MarioGridBot.CORE.GRID.topology_healer import GridTopologyHealer
 from MarioGridBot.CORE.MARKOV.portfolio_risk_guard import PortfolioRiskGuard
-from MarioGridBot.CORE.models import Candle, GridPositionState, PositionLifecycleState
+from MarioGridBot.CORE.models import Candle, GridPositionState, MarkovSignalEvent, PositionLifecycleState
 from MarioGridBot.CORE.spec_manager import SpecManager
+from MarioGridBot.STORAGE.analytics_store import JsonCsvAnalyticsStore
+from MarioGridBot.STORAGE.runtime_store import RuntimeStateStore
 from MarioGridPaper.BROKER.paper_broker import PaperBrokerConfig, PaperGridBroker
 from MarioGridPaper.STORAGE.paper_broker_store import PaperBrokerStore
 
@@ -353,3 +360,112 @@ class TestProdGapsClosure(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(received), 1)
         self.assertEqual(received[0].close_ts_ms, closed_end_ms)
+
+    async def test_paper_historical_funding_catchup_after_restart_and_prod_open_funding_sync(self) -> None:
+        """Доначисляет пропущенные 8h-фандинги при рестарте Paper (с точным qty_at) и синхронизирует открытый FUNDING_FEE в Prod."""
+        # Реальные epoch-границы 8h UTC: 08:00 и 16:00 UTC (2026-12-17)
+        t_open = 1_797_480_000_000       # 04:00 UTC (кратность не 8h; 08:00 = t_open + 4h, 16:00 = t_open + 12h)
+        t_08 = (t_open // 28_800_000 + 1) * 28_800_000
+        t_add = t_08 + 4 * 3_600_000
+        t_16 = t_08 + 8 * 3_600_000
+        t_now = t_16 + 300_000
+
+        with tempfile.TemporaryDirectory() as td:
+            specs = SpecManager(specs_cfg={"SOLUSDT": {"tick_size": "0.01", "step_size": "0.01", "min_qty": "0.01", "min_notional_usd": 5.0}})
+            p_store = PaperBrokerStore(Path(td) / "pb")
+            broker = PaperGridBroker("p_hist", PaperBrokerConfig(0.0, 0.0002, 0.0005, True), specs, p_store, 1e-8)
+            broker.update_price("SOLUSDT", 100.0)
+            # Открыли 2.0 SHORT до 08:00, затем докупили ещё 1.0 SHORT в 12:00 (итого 3.0 к 16:00)
+            broker._apply_fill(
+                order_id=1, client_order_id="c1", symbol="SOLUSDT", order_side="SELL", position_side="SHORT",
+                order_type="MARKET", order_price=100.0, fill_price=100.0, qty=2.0, fee_rate=0.0005, now_ms=t_open,
+            )
+            broker._apply_fill(
+                order_id=2, client_order_id="c2", symbol="SOLUSDT", order_side="SELL", position_side="SHORT",
+                order_type="LIMIT", order_price=100.0, fill_price=100.0, qty=1.0, fee_rate=0.0002, now_ms=t_add,
+            )
+
+            paper_raw = StrictConfigLoader.read_json(PAPER_CFG_PATH)
+            passport = StrictConfigLoader.load_strategy_passport(
+                STRATEGIES_DIR / "atr_grid_5x30_curpx_r3d.json",
+                "p_hist",
+                {**paper_raw["active_strategies"]["markov_grid_paper"], "symbols": ["SOLUSDT"]},
+            )
+            rt_store = RuntimeStateStore(Path(td) / "rt")
+            an = GridAnalyticsManager("p_hist", passport.strategy_id, 1000.0, ["SOLUSDT"], JsonCsvAnalyticsStore("p_hist", Path(td) / "an", 300, 30.0), 0.0)
+            fsm = PositionLifecycleFSM(
+                passport, broker, specs, rt_store,
+                GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
+                GridValidator(specs, 0.05),
+                GridTopologyHealer(specs, True, 0.05, 1e-8, max_active_limit_orders_per_side=5),
+                an, 1e-8, 0.0005, income_collector=broker, liquidation_retry_delay_sec=0.0,
+                order_placement_cfg=OrderPlacementConfig.instant(),
+            )
+            st = fsm.states["SOLUSDT"]["SHORT"]
+            st.lifecycle = PositionLifecycleState.ACTIVE
+            st.in_position = True
+            st.opened_ts_ms = t_open
+            st.entry_price = 100.0
+            st.avg_entry_price = 100.0
+            st.position_qty = 3.0
+            st.entry_fee_usd = 0.10
+            st.accrued_fees_usd = 0.02
+            fsm.last_prices["SOLUSDT"] = 100.0
+
+            class _HistPub(_FakePublicClient):
+                async def get_premium_index_bulk(self, symbols: Any) -> Dict[str, Dict[str, float]]:
+                    return {s: {"mark_price": 100.0, "funding_rate": 0.001, "next_funding_time_ms": t_16 + 28_800_000} for s in symbols}
+
+                async def get_funding_rate_history(self, symbol: str, start_time_ms: Any = None, end_time_ms: Any = None, limit: int = 1000) -> List[Dict[str, Any]]:
+                    _ = symbol, start_time_ms, end_time_ms, limit
+                    return [
+                        {"symbol": "SOLUSDT", "fundingTime": t_08, "fundingRate": "0.001", "markPrice": "100.0"},
+                        {"symbol": "SOLUSDT", "fundingTime": t_16 + 15, "fundingRate": "0.002", "markPrice": "100.0"},
+                    ]
+
+            guard = PortfolioRiskGuard(passport.portfolio_risk, 1000.0)
+            slot = dataclasses.make_dataclass("PaperSlot", [("passport", Any), ("portfolio_risk_guard", Any), ("broker", Any), ("fsm", Any), ("analytics", Any)])(
+                passport, guard, broker, fsm, an
+            )
+            pub = _HistPub(BinanceFuturesConfig.from_dict(paper_raw["binance_futures"]))
+            await refresh_funding_rates(pub, [slot], now_ms=t_now)
+
+            # 08:00: +2.0 * 100 * 0.001 = +0.20; 16:00: +3.0 * 100 * 0.002 = +0.60 -> итого +0.80
+            self.assertAlmostEqual(st.accrued_funding_usd, 0.80, places=6)
+            self.assertAlmostEqual(an.state["open_funding_usd_total"], 0.80, places=6)
+            dash = format_analytics_dashboard_html(an.state)
+            self.assertIn("Комиссии: <code>-$0.12</code>", dash)
+            self.assertIn("Funding: <code>$+0.80</code>", dash)
+
+            # Повторный вызов и живой тик в том же 8h-слоте (с ms-джиттером) не дублируют фандинг
+            broker._funding_snapshots["SOLUSDT"] = (0.002, 100.0, t_16)
+            await refresh_funding_rates(pub, [slot], now_ms=t_now + 60_000)
+            self.assertAlmostEqual(st.accrued_funding_usd, 0.80, places=6)
+
+            # Проверка PROD-ветки (signed fetch_income FUNDING_FEE синхронизирует открытый стейт и аналитику)
+            class _ProdClient:
+                api_key = "LIVE"
+                def __init__(self) -> None:
+                    self.calls = 0
+                async def fetch_income(self, **kw: Any) -> List[Dict[str, Any]]:
+                    _ = kw
+                    self.calls += 1
+                    return [{"tranId": "1", "time": t_08, "incomeType": "FUNDING_FEE", "income": "0.25"}]
+
+            prod_cl = _ProdClient()
+            prod_fsm = PositionLifecycleFSM(
+                passport, prod_cl, specs, RuntimeStateStore(Path(td) / "rt_prod"),
+                GridBuilderFactory.create(passport.grid, GridCapitalSizer(passport.sizing), specs, 0.05),
+                GridValidator(specs, 0.05),
+                GridTopologyHealer(specs, True, 0.05, 1e-8, max_active_limit_orders_per_side=5),
+                an, 1e-8, 0.0005, order_placement_cfg=OrderPlacementConfig.instant(),
+            )
+            pst = prod_fsm.states["SOLUSDT"]["SHORT"]
+            pst.lifecycle, pst.in_position, pst.opened_ts_ms, pst.position_qty = PositionLifecycleState.ACTIVE, True, t_open, 2.0
+            prod_slot = dataclasses.make_dataclass("ProdSlot", [("passport", Any), ("portfolio_risk_guard", Any), ("client", Any), ("fsm", Any), ("analytics", Any)])(
+                passport, guard, prod_cl, prod_fsm, an
+            )
+            await refresh_funding_rates(pub, [prod_slot], now_ms=t_now)
+            await refresh_funding_rates(pub, [prod_slot], now_ms=t_now + 300_000)
+            self.assertEqual(prod_cl.calls, 1)  # водяной знак 8h-окна исключает лишние REST-запросы
+            self.assertAlmostEqual(pst.accrued_funding_usd, 0.25, places=6)

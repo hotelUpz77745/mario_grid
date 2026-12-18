@@ -18,7 +18,11 @@ from MarioGridPaper.BROKER.paper_broker_helpers import (
     build_live_pos_event,
     find_crossed_order_ids,
     has_crossed_limit,
+    is_funding_slot_applied,
     is_limit_crossed,
+    latest_completed_funding_ms,
+    reconcile_historical_funding_events,
+    sum_side_funding_events,
 )
 from MarioGridPaper.STORAGE.paper_broker_store import PaperBrokerStore
 
@@ -123,6 +127,7 @@ class PaperGridBroker:
         mark = float(mark_price) if mark_price > 0.0 else self.last_prices.get(sym, 0.0)
         prev = self._funding_snapshots.get(sym)
         total_cf = 0.0
+        settled = False
         # Если с момента прошлого опроса окно nextFundingTime уже перешагнуло (ts_now >= prev_next)
         if prev is not None:
             p_rate, p_mark, p_next = prev
@@ -131,19 +136,42 @@ class PaperGridBroker:
                 for side in ("LONG", "SHORT"):
                     pos = self._positions.get((sym, side))  # type: ignore[arg-type]
                     key = f"{sym}:{side}"
-                    if not pos or pos["qty"] <= self.qty_zero_epsilon or self._applied_funding_ts.get(key, 0) >= p_next:
+                    if not pos or pos["qty"] <= self.qty_zero_epsilon or is_funding_slot_applied(self._applied_funding_ts.get(key, 0), p_next):
                         continue
                     notional = float(pos["qty"]) * px_ref
                     cf = (-notional * p_rate) if side == "LONG" else (notional * p_rate)
-                    self._funding_events.append(
-                        {"symbol": sym, "positionSide": side, "time": int(p_next), "funding": round(cf, 8)}
-                    )
+                    self._funding_events.append({"symbol": sym, "positionSide": side, "time": int(p_next), "funding": round(cf, 8)})
                     self._applied_funding_ts[key] = int(p_next)
                     total_cf += cf
-        if total_cf != 0.0:
+                    settled = True
+        if settled:
             self._persist()
         self._funding_snapshots[sym] = (float(rate), mark, int(next_funding_time_ms))
         return total_cf
+
+    def needs_historical_funding_catchup(self, symbol: str, side: SideType, opened_ts_ms: int, now_ms: int) -> bool:
+        """Возвращает True, если активная поза пересекла 8h-границу с последнего учтённого фандинга."""
+        sym = symbol.upper().strip()
+        pos = self._positions.get((sym, side))
+        if not pos or pos["qty"] <= self.qty_zero_epsilon or opened_ts_ms <= 0:
+            return False
+        latest_ms = latest_completed_funding_ms(now_ms)
+        return latest_ms > int(opened_ts_ms) and not is_funding_slot_applied(self._applied_funding_ts.get(f"{sym}:{side}", 0), latest_ms)
+
+    def reconcile_historical_funding(self, symbol: str, funding_rows: Sequence[Dict[str, Any]], opened_ts_by_side: Dict[SideType, int], now_ms: int) -> float:
+        """Доначисляет пропущенные из-за рестартов 8h-фандинги по истории /fapi/v1/fundingRate."""
+        total_cf, dirty = reconcile_historical_funding_events(
+            symbol=symbol, funding_rows=funding_rows, positions=self._positions, trades=self._trades,
+            last_prices=self.last_prices, funding_events=self._funding_events,
+            applied_funding_ts=self._applied_funding_ts, opened_ts_by_side=opened_ts_by_side,
+            now_ms=now_ms, eps=self.qty_zero_epsilon,
+        )
+        if dirty:
+            self._persist()
+        return total_cf
+
+    def get_side_funding_usd(self, symbol: str, side: SideType, start_time_ms: Optional[int] = None) -> float:
+        return sum_side_funding_events(self._funding_events, symbol, side, start_time_ms=start_time_ms)
 
     def _persist(self) -> None:
         pos_dump = {
@@ -553,14 +581,7 @@ class PaperGridBroker:
             gross_pnl += float(t.get("realizedPnl", 0.0) or 0.0)
             fees_usd += abs(float(t.get("commission", 0.0) or 0.0))
 
-        funding_usd = 0.0
-        for fe in self._funding_events:
-            if str(fe.get("symbol", "")).upper() != sym or str(fe.get("positionSide", "")).upper() != side:
-                continue
-            ts = int(fe.get("time", 0) or 0)
-            if (start_time_ms is not None and ts < start_time_ms) or (end_time_ms is not None and ts > end_time_ms):
-                continue
-            funding_usd += float(fe.get("funding", 0.0) or 0.0)
+        funding_usd = sum_side_funding_events(self._funding_events, sym, side, start_time_ms=start_time_ms, end_time_ms=end_time_ms)
 
         if matched == 0 and funding_usd == 0.0:
             return None

@@ -70,6 +70,7 @@ class BinanceFuturesAsyncClient:
         self._ticker_price_url = f"{base}/fapi/v1/ticker/price"
         self._time_url = f"{base}/fapi/v1/time"
         self._premium_index_url = f"{base}/fapi/v1/premiumIndex"
+        self._funding_rate_url = f"{base}/fapi/v1/fundingRate"
         self._dual_side_url = f"{base}/fapi/v1/positionSide/dual"
         self._time_offset_ms: int = 0
 
@@ -283,6 +284,22 @@ class BinanceFuturesAsyncClient:
             except (TypeError, ValueError):
                 continue
         return out
+
+    async def get_funding_rate_history(
+        self,
+        symbol: str,
+        start_time_ms: Optional[int] = None,
+        end_time_ms: Optional[int] = None,
+        limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        """Запрашивает публичную историю 8h ставок фандинга (/fapi/v1/fundingRate)."""
+        params: Dict[str, Any] = {"symbol": symbol.upper().strip(), "limit": min(1000, max(1, int(limit)))}
+        if start_time_ms is not None:
+            params["startTime"] = int(start_time_ms)
+        if end_time_ms is not None:
+            params["endTime"] = int(end_time_ms)
+        res = await self._request("GET", self._funding_rate_url, params=params, signed=False)
+        return res.data if (res.success and isinstance(res.data, list)) else []
 
     async def fetch_hedge_mode(self) -> Optional[bool]:
         """Проверяет режим позиций аккаунта (GET /fapi/v1/positionSide/dual): True=HEDGE, False=ONE-WAY."""

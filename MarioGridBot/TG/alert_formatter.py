@@ -203,7 +203,7 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                     if g.target_limits_count > 0
                     else ""
                 )
-                sum_pnl = g.realized_grid_net_usd + g.unrealized_pnl_usd
+                sum_pnl = g.realized_grid_net_usd + g.unrealized_pnl_usd - g.entry_fee_usd + g.accrued_funding_usd
                 lo_s = f"{g.lower_price:.6g}" if g.lower_price is not None else "—"
                 hi_s = f"{g.upper_price:.6g}" if g.upper_price is not None else "—"
                 sl_s = f"{g.stop_loss_price:.6g}" if g.stop_loss_price is not None else "—"

@@ -85,6 +85,7 @@ class GridAnalyticsManager:
             loaded.setdefault("open_realized_grid_gross_usd", 0.0)
             loaded.setdefault("open_accrued_fees_usd", 0.0)
             loaded.setdefault("open_entry_fees_usd", 0.0)
+            loaded.setdefault("open_funding_usd_total", 0.0)
             loaded.setdefault("open_realized_grid_pnl_usd", 0.0)
             loaded.setdefault("open_grid_fills_total", 0)
             loaded.setdefault("open_peels_total", 0)
@@ -118,6 +119,7 @@ class GridAnalyticsManager:
             "open_realized_grid_gross_usd": 0.0,
             "open_accrued_fees_usd": 0.0,
             "open_entry_fees_usd": 0.0,
+            "open_funding_usd_total": 0.0,
             "open_realized_grid_pnl_usd": 0.0,
             "open_grid_fills_total": 0,
             "open_peels_total": 0,
@@ -230,7 +232,7 @@ class GridAnalyticsManager:
     ) -> None:
         st = self._state
         longs, shorts, total_unr = 0, 0, 0.0
-        open_grid_gross, open_grid_fees, open_grid_net_sum, open_entry_fees = 0.0, 0.0, 0.0, 0.0
+        open_grid_gross, open_grid_fees, open_grid_net_sum, open_entry_fees, open_funding_sum = 0.0, 0.0, 0.0, 0.0, 0.0
         open_peel_net_sum, open_peel_pct_sum = 0.0, 0.0
         details: List[Dict[str, Any]] = []
 
@@ -246,6 +248,7 @@ class GridAnalyticsManager:
             open_grid_gross += float(gs.realized_grid_pnl_usd)
             open_grid_fees += float(gs.accrued_fees_usd)
             open_entry_fees += float(gs.entry_fee_usd)
+            open_funding_sum += float(gs.accrued_funding_usd or 0.0)
             open_grid_net_sum += grid_net
             open_peel_net_sum += float(gs.peel_realized_net_usd)
             open_peel_pct_sum += float(gs.peel_move_pct_sum)
@@ -275,9 +278,10 @@ class GridAnalyticsManager:
                     "entry_fee_usd": round(float(gs.entry_fee_usd), 4),
                     "realized_grid_pnl_usd": round(float(gs.realized_grid_pnl_usd), 4),
                     "accrued_fees_usd": round(float(gs.accrued_fees_usd), 4),
+                    "accrued_funding_usd": round(float(gs.accrued_funding_usd or 0.0), 4),
                     "realized_grid_net_usd": round(grid_net, 4),
                     "unrealized_pnl_usd": round(unr, 4),
-                    "total_cycle_pnl_usd": round(grid_net + unr, 4),
+                    "total_cycle_pnl_usd": round(grid_net + unr - float(gs.entry_fee_usd or 0.0) + float(gs.accrued_funding_usd or 0.0), 4),
                     "pos_capital_usd": round(float(prof["pos_usd"]), 2),
                     "open_unload_capital_usd": round(float(prof["open_unload_usd"]), 2),
                     "queued_unload_capital_usd": round(float(prof["queued_unload_usd"]), 2),
@@ -311,6 +315,7 @@ class GridAnalyticsManager:
         st["open_realized_grid_gross_usd"] = round(open_grid_gross, 4)
         st["open_accrued_fees_usd"] = round(open_grid_fees, 4)
         st["open_entry_fees_usd"] = round(open_entry_fees, 4)
+        st["open_funding_usd_total"] = round(open_funding_sum, 4)
         st["open_realized_grid_pnl_usd"] = round(open_grid_net_sum, 4)
         st["open_grid_fills_total"] = sum(int(gs.grid_fills_count) for gs in active_states)
         st["open_peels_total"] = sum(int(gs.peels_count) for gs in active_states)

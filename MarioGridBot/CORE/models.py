@@ -179,6 +179,7 @@ class GridPositionState:
     entry_fee_usd: float = 0.0
     realized_grid_pnl_usd: float = 0.0
     accrued_fees_usd: float = 0.0
+    accrued_funding_usd: float = 0.0
     exit_reason: Optional[ExitReasonType] = None
     exit_detail: Optional[str] = None
     last_updated_ts_ms: Optional[int] = None
@@ -459,6 +460,7 @@ class GridPositionState:
         self.entry_fee_usd = 0.0
         self.realized_grid_pnl_usd = 0.0
         self.accrued_fees_usd = 0.0
+        self.accrued_funding_usd = 0.0
         self.exit_reason = None
         self.exit_detail = None
         self.last_updated_ts_ms = now_ts_ms
@@ -500,6 +502,7 @@ class GridPositionState:
             "entry_fee_usd": round(float(self.entry_fee_usd), 6),
             "realized_grid_pnl_usd": round(float(self.realized_grid_pnl_usd), 6),
             "accrued_fees_usd": round(float(self.accrued_fees_usd), 6),
+            "accrued_funding_usd": round(float(self.accrued_funding_usd), 6),
             "exit_reason": self.exit_reason,
             "exit_detail": self.exit_detail,
             "last_updated_ts_ms": self.last_updated_ts_ms,
@@ -529,12 +532,8 @@ class GridPositionState:
             entry_price=float(raw["entry_price"]) if raw["entry_price"] is not None else None,
             avg_entry_price=float(raw["avg_entry_price"]) if raw["avg_entry_price"] is not None else None,
             position_qty=float(raw["position_qty"]),
-            initial_entry_qty=(
-                float(raw["initial_entry_qty"]) if raw["initial_entry_qty"] is not None else None
-            ),
-            allocated_notional_usd=(
-                float(raw["allocated_notional_usd"]) if raw["allocated_notional_usd"] is not None else None
-            ),
+            initial_entry_qty=(float(raw["initial_entry_qty"]) if raw["initial_entry_qty"] is not None else None),
+            allocated_notional_usd=(float(raw["allocated_notional_usd"]) if raw["allocated_notional_usd"] is not None else None),
             grid_mode=str(raw["grid_mode"]) if raw["grid_mode"] is not None else None,
             atr_cap_mode=str(raw["atr_cap_mode"]) if raw.get("atr_cap_mode") is not None else None,
             entry_atr=float(raw["entry_atr"]) if raw.get("entry_atr") is not None else None,
@@ -562,11 +561,10 @@ class GridPositionState:
             entry_fee_usd=float(raw.get("entry_fee_usd", 0.0)),
             realized_grid_pnl_usd=float(raw["realized_grid_pnl_usd"]),
             accrued_fees_usd=float(raw["accrued_fees_usd"]),
+            accrued_funding_usd=float(raw.get("accrued_funding_usd", 0.0)),
             exit_reason=raw["exit_reason"],
             exit_detail=str(raw["exit_detail"]) if raw["exit_detail"] is not None else None,
-            last_updated_ts_ms=(
-                int(raw["last_updated_ts_ms"]) if raw["last_updated_ts_ms"] is not None else None
-            ),
+            last_updated_ts_ms=(int(raw["last_updated_ts_ms"]) if raw["last_updated_ts_ms"] is not None else None),
         )
 
 
