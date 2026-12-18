@@ -82,7 +82,9 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
     open_peels = int(state.get("open_peels_total", 0))
     total_peels = closed_peels + open_peels
     total_acc = max(0, (closed_all + open_all) - total_peels)
-    tot_peel_net = float(state.get("peel_realized_net_total", 0.0)) + float(state.get("open_peel_realized_net_total", 0.0))
+    closed_peel_net = float(state.get("peel_realized_net_total", 0.0))
+    open_peel_net = float(state.get("open_peel_realized_net_total", 0.0))
+    tot_peel_net = closed_peel_net + open_peel_net
     tot_peel_pct = float(state.get("peel_move_pct_total", 0.0)) + float(state.get("open_peel_move_pct_total", 0.0))
     avg_peel_tag = (
         f" (ср. чек: <b>{_fmt_usd_signed(tot_peel_net / total_peels)}</b> / <code>+{tot_peel_pct / total_peels:.2f}%</code>)"
@@ -90,21 +92,27 @@ def format_analytics_dashboard_html(state: Dict[str, Any]) -> str:
         else ""
     )
     fills_hdr = (
-        f"доборов: <b>{total_acc}</b> | fills: <b>{total_peels}</b> (закр: <code>{closed_peels}</code> | акт: <code>{open_peels}</code>){avg_peel_tag}"
+        f"доборов: <b>{total_acc}</b> | fills: <b>{total_peels}</b> (закр: <code>{closed_peels}</code> | акт: <code>{open_peels}</code>)"
         if open_peels > 0
-        else f"доборов: <b>{total_acc}</b> | fills: <b>{total_peels}</b>{avg_peel_tag}"
+        else f"доборов: <b>{total_acc}</b> | fills: <b>{total_peels}</b>"
+    )
+    grid_split_tag = (
+        f" [закр: <code>{_fmt_usd_signed(closed_peel_net)}</code> | акт: <code>{_fmt_usd_signed(open_peel_net)}</code>]"
+        if (closed_peels > 0 and open_peels > 0)
+        else ""
     )
     return (
         f"📊 <b>MarioGrid Analytics</b> (<code>{state['slot_id']}</code>)\n"
         f"Паспорт: <code>{state['strategy_id']}</code>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"Старт: <code>${start_b:,.2f}</code> → Equity: <b>${cur_eq:,.2f}</b>\n"
-        f"Net PnL: <b>{_fmt_usd_signed(state['net_pnl_usd'], True)}</b> (<b>{state['roi_pct']:+.2f}%</b>)\n"
-        f"[Real закр.: <code>{_fmt_usd_signed(state['realized_pnl_usd'])}</code> | Сетка акт.: <code>{_fmt_usd_signed(open_grid_real)}</code> | Float: <code>{_fmt_usd_signed(state['unrealized_pnl_usd'])}</code>{entry_fee_tag}]\n"
+        f"Net PnL (Тотал): <b>{_fmt_usd_signed(state['net_pnl_usd'], True)}</b> (<b>{state['roi_pct']:+.2f}%</b>)\n"
+        f"[Real закр.: <code>{_fmt_usd_signed(state['realized_pnl_usd'])}</code> | Реал акт.: <code>{_fmt_usd_signed(open_grid_real)}</code> | Float: <code>{_fmt_usd_signed(state['unrealized_pnl_usd'])}</code>{entry_fee_tag}]\n"
         f"🏆 ATH: <code>${peak_eq:,.2f}</code> (<code>{peak_roi:+.2f}%</code>) | MinEq: <code>${state['min_equity_usd']:,.2f}</code>\n"
         f"MaxDD: <code>{state['max_drawdown_pct']:.2f}%</code> (<code>${state['max_drawdown_usd']:,.2f}</code>)\n"
         f"Циклов: <b>{state['cycles_total']}</b> | WR: <b>{state['winrate_pct']:.1f}%</b> | PF: <b>{state['profit_factor']:.2f}</b>\n"
         f"Ping-Pong: {fills_hdr}\n"
+        f"Сеткой (Σ профит): <b>{_fmt_usd_signed(tot_peel_net)}</b>{grid_split_tag}{avg_peel_tag}\n"
         f"Комиссии: <code>-${abs(state['total_fees_usd']):,.2f}</code> | Funding: <code>{_fmt_usd_signed(state['total_funding_usd'])}</code>\n"
         f"Активных сеток: <b>{open_l + open_s}</b> (<code>{open_l}L / {open_s}S</code>)"
         f"{ex_line}\n"
@@ -131,6 +139,7 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
             acc = int(g.get("accumulate_fills_count", max(0, fills - peels)))
             avg_u = float(g.get("avg_peel_usd", 0.0))
             avg_p = float(g.get("avg_peel_pct", 0.0))
+            peel_net = float(g.get("peel_realized_net_usd", avg_u * peels if peels > 0 else 0.0))
             peel_s = f" (ср. <b>{_fmt_usd_signed(avg_u)}</b> / <code>+{avg_p:.2f}%</code>)" if peels > 0 else ""
             cap_lines = _format_capital_lines(g)
             cap_block = ("\n".join(cap_lines) + "\n") if cap_lines else ""
@@ -150,8 +159,8 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
                 f"{cap_block}"
                 f"  Диапазон: <code>{_fmt_num(g['lower_price'])} .. {_fmt_num(g['upper_price'])}</code> | SL: <code>{_fmt_num(g['stop_loss_price'])}</code>\n"
                 f"{step_line}"
-                f"  Ping-Pong: добор: <code>{acc}</code> | fills: <b>{peels}</b>{peel_s}\n"
-                f"  Сеткой: <b>{_fmt_usd_signed(real_net)}</b> | Float: <b>{_fmt_usd_signed(unr_v)}</b> | Σ: <b>{_fmt_usd_signed(tot_v)}</b>"
+                f"  Ping-Pong: добор: <code>{acc}</code> | fills: <b>{peels}</b> | Сеткой: <b>{_fmt_usd_signed(peel_net)}</b>{peel_s}\n"
+                f"  Поза (PnL): Реал <code>{_fmt_usd_signed(real_net)}</code> | Float <code>{_fmt_usd_signed(unr_v)}</code> | Тотал: <b>{_fmt_usd_signed(tot_v)}</b>"
             )
 
     per_side = state.get("per_side") or {}
@@ -168,8 +177,9 @@ def format_active_grids_html(state: Dict[str, Any]) -> str:
             avg_s = f" (ср. {_fmt_usd_signed(p_net / c_peels)} / +{p_pct / c_peels:.2f}%)" if c_peels > 0 else ""
             s_em = "🟢" if c.get("side") == "LONG" else "🔴"
             lines.append(
-                f"• {s_em} <code>{c['symbol']}</code> {c['side']}: <b>{_fmt_usd_signed(c['net_pnl_usd'])}</b> "
-                f"(циклов: {c['cycles']}, WR: {wr:.0f}%, доборов: {c_acc}, fills: {c_peels}{avg_s}, SL: {c['sl_count']})"
+                f"• {s_em} <code>{c['symbol']}</code> {c['side']}: Тотал <b>{_fmt_usd_signed(c['net_pnl_usd'])}</b> | "
+                f"Сеткой <b>{_fmt_usd_signed(p_net)}</b>{avg_s} "
+                f"(циклов: {c['cycles']}, WR: {wr:.0f}%, доборов: {c_acc}, fills: {c_peels}, SL: {c['sl_count']})"
             )
     else:
         per_coin = state.get("per_coin") or {}

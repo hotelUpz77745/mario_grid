@@ -144,6 +144,7 @@ class ActiveGridBrief:
     cur_acc_pct: float = 0.0
     plan_unload_pct: float = 0.0
     plan_acc_pct: float = 0.0
+    peel_realized_net_usd: float = 0.0
     avg_peel_usd: float = 0.0
     avg_peel_pct: float = 0.0
 

@@ -525,24 +525,30 @@ class TestLifecycleFSMAndReconciliation(unittest.IsolatedAsyncioTestCase):
                     # 2. Частичное, затем полное исполнение контр-UNLOAD на anchor (ПИЛЛИНГ)
                     unl_lvl = st.levels[anchor]
                     assert unl_lvl.order_id is not None
+                    q_unl = float(unl_lvl.order_qty)
                     part_ev = {
                         "e": "ORDER_TRADE_UPDATE", "E": 1_700_000_015_000,
                         "o": {
                             "s": "SOLUSDT", "ps": "SHORT", "S": "BUY", "i": unl_lvl.order_id,
                             "c": unl_lvl.client_order_id or "", "X": "PARTIALLY_FILLED", "o": "LIMIT",
-                            "p": str(unl_lvl.price), "ap": str(unl_lvl.price), "q": str(unl_lvl.order_qty),
-                            "z": str(round(unl_lvl.order_qty * 0.5, 2)), "l": str(round(unl_lvl.order_qty * 0.5, 2)),
-                            "rp": "1.20", "n": "0.02", "N": "USDT",
+                            "p": str(unl_lvl.price), "ap": str(unl_lvl.price), "q": str(q_unl),
+                            "z": str(round(q_unl * 0.5, 2)), "l": str(round(q_unl * 0.5, 2)),
+                            "rp": "1.20", "n": "0.0005", "N": "USDT",
                         },
                     }
                     ex.prices["SOLUSDT"] = unl_lvl.price
                     fsm.on_price_tick("SOLUSDT", unl_lvl.price)
                     await uds.dispatch_raw_event(part_ev)
                     full_ev = ex.simulate_limit_fill_payload(unl_lvl.order_id, realized_pnl=1.30)
-                    full_ev["o"]["n"] = "0.03"
+                    full_ev["o"]["n"] = "0.0007"
                     await uds.dispatch_raw_event(full_ev)
                     self.assertEqual(st.peels_count, 1)
-                    self.assertAlmostEqual(st.peel_realized_net_usd, 2.45, places=6)
+                    # Биржевой Realized: +1.20 + 1.30 - fees(0.02 + 0.0005 + 0.0007) = +2.4788
+                    self.assertAlmostEqual(st.realized_grid_net_pnl_usd(), 2.4788, places=6)
+                    # Чистый Ping-Pong спред (acc_lvl -> unl_lvl) * qty - парная комиссия > 0
+                    expected_step = st.step_ping_pong_net_usd(acc_lvl.price, unl_lvl.price, q_unl, 0.0012)
+                    self.assertAlmostEqual(st.peel_realized_net_usd, expected_step, places=6)
+                    self.assertGreater(st.peel_realized_net_usd, 0.0)
                     self.assertEqual(st.levels[anchor + 1].status, "OPEN")
 
                     # 3. Внешняя отмена CANCELED на живом ордере -> немедленное авто-лечение без дыр

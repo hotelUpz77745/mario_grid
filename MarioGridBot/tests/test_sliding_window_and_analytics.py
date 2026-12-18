@@ -250,10 +250,15 @@ class TestSlidingWindowPacingAndLiveAnalytics(unittest.IsolatedAsyncioTestCase):
             snap_html = format_status_snapshot_html(
                 StatusSnapshot(False, True, 0.1, True, "pnl_slot", passport.strategy_id, "atr_range", "cap_sl_pct", True, "risk_parity_grid", 1, fsm.get_equity_usd(), 10, [brief])
             )
-            self.assertIn("Сетка акт.:", dash_html)
+            self.assertIn("Реал акт.:", dash_html)
+            self.assertIn("Сеткой (Σ профит):", dash_html)
+            self.assertIn("Net PnL (Тотал):", dash_html)
             self.assertIn("акт: <code>1</code>", dash_html)
             self.assertIn("Сеткой:", grids_html)
+            self.assertIn("Поза (PnL):", grids_html)
+            self.assertIn("Тотал:", grids_html)
             self.assertIn("Сеткой=", snap_html)
+            self.assertIn("Поза=", snap_html)
             self.assertIn(f"lim=<code>{brief.open_limits_count}/{brief.target_limits_count}</code>", snap_html)
 
             # Закрытие по SL переносит PnL в закрытый и обнуляет open_realized_grid_pnl_usd без двойного учёта

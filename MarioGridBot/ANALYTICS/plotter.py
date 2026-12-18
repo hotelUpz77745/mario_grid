@@ -46,6 +46,7 @@ def generate_equity_curve(
     winrate_pct = float(st["winrate_pct"])
     grid_fills = int(st["grid_fills_total"]) + int(st.get("open_grid_fills_total", 0))
     peels_total = int(st.get("peels_total", 0)) + int(st.get("open_peels_total", 0))
+    peel_profit_total = float(st.get("peel_realized_net_total", 0.0)) + float(st.get("open_peel_realized_net_total", 0.0))
     acc_total = max(0, grid_fills - peels_total)
 
     times, balances = analytics.extract_equity_series()
@@ -128,11 +129,11 @@ def generate_equity_curve(
 
         stats_box = (
             f"ИТОГИ MARIOGRID:\n"
-            f"• Net PnL: {net_pnl:+.2f} USDT ({roi_pct:+.2f}%)\n"
-            f"• Real (закр./сетка) / Float: {realized:+.2f} ({open_grid_real:+.2f}) / {unrealized:+.2f} USDT\n"
+            f"• Net PnL (Тотал): {net_pnl:+.2f} USDT ({roi_pct:+.2f}%)\n"
+            f"• Real (закр./акт.) / Float: {realized:+.2f} ({open_grid_real:+.2f}) / {unrealized:+.2f} USDT\n"
             f"• ATH: {ath_val:,.2f} USDT ({peak_roi:+.2f}%)\n"
             f"• MaxDD: {max_dd_pct:.2f}% (-{max_dd_usd:.2f} USDT)\n"
-            f"• Циклов: {cycles_total} (WR {winrate_pct:.1f}%) | Ping-Pong: добор {acc_total} | fills {peels_total}"
+            f"• Циклов: {cycles_total} (WR {winrate_pct:.1f}%) | добор {acc_total} | fills {peels_total} (сеткой {peel_profit_total:+.2f}$)"
         )
         ax1.text(
             0.015,

@@ -52,7 +52,10 @@ class GridAnalyticsManager:
 
     @staticmethod
     def _empty_coin() -> Dict[str, Any]:
-        return {"cycles": 0, "wins": 0, "peels": 0, "grid_fills": 0, "net_pnl_usd": 0.0, "fees_usd": 0.0, "sl_count": 0}
+        return {
+            "cycles": 0, "wins": 0, "peels": 0, "peel_realized_net_usd": 0.0,
+            "peel_move_pct_sum": 0.0, "grid_fills": 0, "net_pnl_usd": 0.0, "fees_usd": 0.0, "sl_count": 0,
+        }
 
     @staticmethod
     def _empty_side(symbol: str, side: str) -> Dict[str, Any]:
@@ -97,6 +100,8 @@ class GridAnalyticsManager:
             for coin_data in loaded["per_coin"].values():
                 if isinstance(coin_data, dict):
                     coin_data.setdefault("peels", 0)
+                    coin_data.setdefault("peel_realized_net_usd", 0.0)
+                    coin_data.setdefault("peel_move_pct_sum", 0.0)
             for side_data in loaded["per_side"].values():
                 if isinstance(side_data, dict):
                     side_data.setdefault("peel_realized_net_usd", 0.0)
@@ -190,6 +195,8 @@ class GridAnalyticsManager:
             coin["wins"] += 1
         coin["grid_fills"] += int(record.grid_fills_count)
         coin["peels"] = int(coin.get("peels", 0)) + int(record.peels_count)
+        coin["peel_realized_net_usd"] = round(float(coin.get("peel_realized_net_usd", 0.0)) + float(record.peel_realized_net_usd), 4)
+        coin["peel_move_pct_sum"] = round(float(coin.get("peel_move_pct_sum", 0.0)) + float(record.peel_move_pct_sum), 4)
         coin["net_pnl_usd"] = round(float(coin["net_pnl_usd"]) + record.net_pnl_usd, 4)
         coin["fees_usd"] = round(float(coin["fees_usd"]) + abs(record.fees_usd), 4)
         if record.exit_reason == "STOP_LOSS":

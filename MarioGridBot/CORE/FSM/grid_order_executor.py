@@ -126,6 +126,7 @@ class GridOrderExecutor:
                 lvl.status = "IDLE"
                 lvl.order_id = None
                 lvl.client_order_id = None
+                lvl.filled_qty = 0.0
 
         for seq, idx in enumerate(ordered_indices):
             lvl = state.levels[idx]
@@ -134,6 +135,7 @@ class GridOrderExecutor:
             cid = self.build_client_order_id(state.symbol, state.side, lvl.index, now_ms + seq)
             lvl.status = "PLACING"
             lvl.client_order_id = cid
+            lvl.filled_qty = 0.0
             specs.append(
                 {
                     "symbol": state.symbol,
@@ -188,17 +190,20 @@ class GridOrderExecutor:
                 lvl.order_id = None
                 lvl.client_order_id = None
                 lvl.order_qty = 0.0
+                lvl.filled_qty = 0.0
                 lvl.status = "IDLE"
             elif lvl.index in plan.matched_orders:
                 lvl.order_id = plan.matched_orders[lvl.index]
                 lvl.order_qty = lvl.order_qty if lvl.order_qty > 0.0 else state.interval_qty_for_level(lvl.index)
-                lvl.status = "OPEN"
+                if lvl.status != "PARTIALLY_FILLED":
+                    lvl.status = "OPEN"
             elif lvl.status == "FILLED" and lvl.order_id is not None and lvl.index not in planned_indices:
                 # Сохраняем незакрытое событие немедленного исполнения до прихода ORDER_TRADE_UPDATE
                 continue
             else:
                 lvl.order_id = None
                 lvl.client_order_id = None
+                lvl.filled_qty = 0.0
                 lvl.status = "IDLE"
 
         placed = 0
@@ -213,6 +218,7 @@ class GridOrderExecutor:
                 lvl.order_side = p_ord.order_side
                 lvl.order_qty = p_ord.qty
                 lvl.client_order_id = cid
+                lvl.filled_qty = 0.0
                 lvl.status = "PLACING"
                 specs.append(
                     {

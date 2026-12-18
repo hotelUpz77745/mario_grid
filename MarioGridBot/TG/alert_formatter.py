@@ -94,7 +94,8 @@ def format_domain_event_html(event: DomainEvent) -> Optional[str]:
         return (
             f"🏁 <b>GRID CLOSED {r.symbol} {r.side}</b> (<code>{r.exit_reason}</code>)\n"
             f"Вход: <code>{r.entry_price:.6g}</code> → Выход: <code>{r.exit_price:.6g}</code> | "
-            f"Ping-Pong: добор <code>{r_acc}</code> | fills <b>{r.peels_count}</b>\n"
+            f"Ping-Pong: добор <code>{r_acc}</code> | fills <b>{r.peels_count}</b> "
+            f"(сеткой <b>${0.0 if abs(r.peel_realized_net_usd) < 0.005 else r.peel_realized_net_usd:+.2f}</b>)\n"
             f"Gross: <code>${r.gross_pnl_usd:+.2f}</code> | Fee: <code>-${abs(r.fees_usd):.2f}</code> | "
             f"Fund: <code>${r.funding_usd:+.2f}</code>\n"
             f"Net PnL: <b>${r.net_pnl_usd:+.2f}</b> | Equity: <code>${event.equity_after_usd:,.2f}</code>"
@@ -212,7 +213,8 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                     if g.peels_count > 0
                     else ""
                 )
-                grid_net_s = f"${0.0 if abs(g.realized_grid_net_usd) < 0.005 else g.realized_grid_net_usd:+.2f}"
+                peel_net_s = f"${0.0 if abs(g.peel_realized_net_usd) < 0.005 else g.peel_realized_net_usd:+.2f}"
+                real_net_s = f"${0.0 if abs(g.realized_grid_net_usd) < 0.005 else g.realized_grid_net_usd:+.2f}"
                 unr_s = f"${0.0 if abs(g.unrealized_pnl_usd) < 0.005 else g.unrealized_pnl_usd:+.2f}"
                 sum_s = f"${0.0 if abs(sum_pnl) < 0.005 else sum_pnl:+.2f}"
                 lines.append(
@@ -220,7 +222,7 @@ def format_status_snapshot_html(snap: StatusSnapshot) -> str:
                     f"L<code>{g.cur_grid_index}/{tot}</code> | {lim_str}"
                     f"[<code>{lo_s}..{hi_s}</code>] SL=<code>{sl_s}</code> | "
                     f"добор=<code>{acc}</code> | fills=<b>{g.peels_count}</b>{peel_avg_s} | "
-                    f"Сеткой=<b>{grid_net_s}</b> | Float=<b>{unr_s}</b> (Σ <b>{sum_s}</b>)"
+                    f"Сеткой=<b>{peel_net_s}</b> | Поза=<b>{sum_s}</b> (Реал <code>{real_net_s}</code> / Float <code>{unr_s}</code>)"
                 )
     if snap.is_paused:
         lines.append("")

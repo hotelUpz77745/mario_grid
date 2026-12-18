@@ -75,16 +75,29 @@ def record_and_log_partial_fill(
     level: GridLevelState,
     event: OrderTradeUpdateEvent,
 ) -> None:
-    """Фиксирует инкрементальный PnL/комиссию/прогресс PARTIALLY_FILLED и логирует событие (добор или разгрузка)."""
+    """Фиксирует инкрементальный PnL/комиссию/спред пиллинга при PARTIALLY_FILLED и логирует событие."""
     is_open_fill = (state.side == "LONG" and event.order_side == "BUY") or (
         state.side == "SHORT" and event.order_side == "SELL"
     )
     fee_u = compute_fee_usdt(event)
+    px = event.avg_price if event.avg_price > 0.0 else (event.price if event.price > 0.0 else level.price)
+    prev_px = (
+        float(state.levels[state.cur_grid_index].price)
+        if (state.cur_grid_index is not None and 0 <= state.cur_grid_index < len(state.levels))
+        else 0.0
+    )
+    already = float(level.filled_qty) if level.status == "PARTIALLY_FILLED" else 0.0
+    delta_q = max(0.0, float(event.executed_qty) - already)
+    if delta_q <= 0.0 and event.last_filled_qty > 0.0:
+        delta_q = float(event.last_filled_qty)
     state.realized_grid_pnl_usd += event.realized_pnl_usd
     state.accrued_fees_usd += fee_u
     if not is_open_fill:
-        state.peel_realized_net_usd += event.realized_pnl_usd - fee_u
-    if event.executed_qty > level.filled_qty:
+        state.peel_realized_net_usd += state.step_ping_pong_net_usd(
+            prev_px, px, delta_q, fee_u, fallback_rp=event.realized_pnl_usd
+        )
+    level.status = "PARTIALLY_FILLED"
+    if event.executed_qty > already:
         level.filled_qty = float(event.executed_qty)
     log_partial_fill(logger, state, level, event, is_open_fill, fee_u)
 
@@ -121,12 +134,14 @@ def apply_full_fill_and_log(
     )
     prev_slider = state.cur_grid_index
     fee_u = compute_fee_usdt(event)
+    peel_before = float(state.peel_realized_net_usd)
     state.record_level_fill(
         level, exec_qty, fill_px, is_unload=(not is_open_fill),
         realized_pnl_usd=event.realized_pnl_usd,
         fee_asset=event.commission_asset, fee_amount=event.commission_amount,
     )
-    log_full_fill(logger, state, level, event, exec_qty, fill_px, is_open_fill, prev_slider, fee_u)
+    step_net = float(state.peel_realized_net_usd) - peel_before
+    log_full_fill(logger, state, level, event, exec_qty, fill_px, is_open_fill, prev_slider, fee_u, step_net=step_net)
     return is_open_fill, exec_qty, fill_px
 
 
@@ -140,16 +155,18 @@ def log_full_fill(
     is_open_fill: bool,
     prev_slider: int | None,
     fee_usdt: float,
+    step_net: float = 0.0,
 ) -> None:
-    """Пишет в logs/all.log полное исполнение уровня (ДОБОР или ПИЛЛИНГ), PnL и сдвиг ползунка."""
+    """Пишет в logs/all.log полное исполнение уровня (ДОБОР или ПИЛЛИНГ), шаг сетки, rp и сдвиг ползунка."""
     kind = "ДОБОР/ACC" if is_open_fill else "ПИЛЛИНГ/UNLOAD"
     tot = max(1, len(state.levels) - 1)
     acc_fills = max(0, int(state.grid_fills_count) - int(state.peels_count))
     prev_s = f"L{prev_slider}" if prev_slider is not None else "L?"
+    step_tag = f" сеткой=${step_net:+.4f}" if not is_open_fill else ""
     logger.info(
         f"[{state.symbol}][{state.side}] FILL FULL ({kind}) | L{level.index}/{tot} {event.order_side} "
         f"@ {fill_px:.6g} (lvl={level.price:.6g}) qty={exec_qty} pos_qty={state.position_qty} "
-        f"avg={state.avg_entry_price or 0.0:.6g} rp=${event.realized_pnl_usd:+.4f} fee=${fee_usdt:.4f} "
+        f"avg={state.avg_entry_price or 0.0:.6g}{step_tag} rp=${event.realized_pnl_usd:+.4f} fee=${fee_usdt:.4f} "
         f"| slider {prev_s}->L{state.cur_grid_index} | доборов={acc_fills} peels={state.peels_count}"
     )
 

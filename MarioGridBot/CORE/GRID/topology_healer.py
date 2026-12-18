@@ -105,6 +105,7 @@ def build_active_grid_brief(
         cur_acc_pct=round(float(prof["cur_acc_pct"]), 1),
         plan_unload_pct=round(float(prof["plan_unload_pct"]), 1),
         plan_acc_pct=round(float(prof["plan_acc_pct"]), 1),
+        peel_realized_net_usd=round(float(state.peel_realized_net_usd), 4),
         avg_peel_usd=round(state.avg_peel_usd(), 4),
         avg_peel_pct=round(state.avg_peel_pct(), 3),
     )

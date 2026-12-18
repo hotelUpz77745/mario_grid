@@ -358,6 +358,54 @@ class TestGridComprehensiveV2(unittest.IsolatedAsyncioTestCase):
             router.on_raw_tick(PriceTick("SOLUSDT", 98.5, 5000))
             self.assertFalse(router._crossed_queue.empty())
 
+    def test_ping_pong_positive_profit_split_when_exchange_realized_is_negative_and_migration(self) -> None:
+        """Кейс SHORT с доборами: биржевой rp < 0 (против низкой Avg), но Ping-Pong профит > 0 и мигрирует из legacy."""
+        from MarioGridBot.ANALYTICS.formatters import format_active_grids_html, format_analytics_dashboard_html
+        from MarioGridBot.ANALYTICS.grid_analytics import GridAnalyticsManager
+        from MarioGridBot.CORE.models import GridLevelState, GridPositionState, PositionLifecycleState
+        from MarioGridBot.STORAGE.analytics_store import JsonCsvAnalyticsStore
+
+        levels = [
+            GridLevelState(0, 0.04300, "UNLOAD", "BUY", 254.0, 254.0),
+            GridLevelState(1, 0.04493, "ANCHOR", None, 254.0, 0.0),
+            GridLevelState(2, 0.04561, "ACCUMULATE", "SELL", 254.0, 254.0),
+            GridLevelState(3, 0.04629, "ACCUMULATE", "SELL", 254.0, 254.0),
+        ]
+        st = GridPositionState(
+            symbol="DOGEUSDT", side="SHORT", lifecycle=PositionLifecycleState.ACTIVE,
+            in_position=True, entry_price=0.04493, avg_entry_price=0.04513, position_qty=7620.0,
+            lower_price=0.04300, upper_price=0.04629, stop_loss_price=0.05041,
+            anchor_index=1, cur_grid_index=1, single_level_qty=254.0, levels=levels, entry_fee_usd=0.15,
+        )
+        # Добор на L2 -> L3, затем пиллинг L3 -> L2 с отрицательным биржевым rp=-0.29 (выше средней Avg=0.04513)
+        st.record_level_fill(levels[2], 254.0, 0.04561, is_unload=False, realized_pnl_usd=0.0, fee_amount=0.0024)
+        st.record_level_fill(levels[3], 254.0, 0.04629, is_unload=False, realized_pnl_usd=0.0, fee_amount=0.0024)
+        st.record_level_fill(levels[2], 254.0, 0.04561, is_unload=True, realized_pnl_usd=-0.29, fee_amount=0.0024)
+
+        self.assertLess(st.realized_grid_net_pnl_usd(), -0.25)
+        self.assertGreater(st.peel_realized_net_usd, 0.16)
+        self.assertGreater(st.avg_peel_usd(), 0.16)
+        self.assertGreater(st.avg_peel_pct(), 1.4)
+
+        with tempfile.TemporaryDirectory() as td:
+            an = GridAnalyticsManager("s", "strat", 1000.0, ["DOGEUSDT"], JsonCsvAnalyticsStore("s", Path(td), 300, 30.0), 0.0)
+            eq = 1000.0 + st.realized_grid_net_pnl_usd() + st.unrealized_pnl_usd(0.04553) - st.entry_fee_usd
+            an.update_active_grids([st], {"DOGEUSDT": 0.04553}, eq)
+            cards = format_active_grids_html(an.state)
+            dash = format_analytics_dashboard_html(an.state)
+            self.assertIn("Сеткой: <b>$+", cards)
+            self.assertIn("Поза (PnL): Реал <code>$-", cards)
+            self.assertIn("Тотал: <b>$-", cards)
+            self.assertIn("Сеткой (Σ профит): <b>$+", dash)
+            self.assertIn("Net PnL (Тотал):", dash)
+
+        # Проверка легаси-миграции уже работающей на сервере позиции без поля ping_pong_pnl_v2
+        raw_legacy = st.to_dict()
+        raw_legacy.pop("ping_pong_pnl_v2", None)
+        raw_legacy["peel_realized_net_usd"] = -0.2972
+        restored = GridPositionState.from_dict(raw_legacy)
+        self.assertGreater(restored.peel_realized_net_usd, 0.15)
+
 
 if __name__ == "__main__":
     unittest.main()

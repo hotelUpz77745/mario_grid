@@ -271,6 +271,21 @@ class GridPositionState:
         from MarioGridBot.CORE.capital_profile import compute_state_capital_profile
         return compute_state_capital_profile(self, current_price, maker_fee_rate=maker_fee_rate)
 
+    def step_ping_pong_net_usd(
+        self,
+        prev_px: float,
+        fill_px: float,
+        qty: float,
+        fee_usdt: float,
+        fallback_rp: float = 0.0,
+    ) -> float:
+        """Чистый профит одного Ping-Pong шага `prev_px -> fill_px` с учётом парных комиссий."""
+        if prev_px > 0.0 and fill_px > 0.0 and qty > 0.0:
+            gross = ((float(fill_px) - float(prev_px)) if self.side == "LONG" else (float(prev_px) - float(fill_px))) * float(qty)
+            rt_fee = (float(fee_usdt) * (1.0 + (float(prev_px) / float(fill_px)))) if fee_usdt > 0.0 else 0.0
+            return gross - rt_fee
+        return float(fallback_rp) - float(fee_usdt)
+
     def record_level_fill(
         self,
         level: GridLevelState,
@@ -281,10 +296,12 @@ class GridPositionState:
         fee_asset: str = "",
         fee_amount: float = 0.0,
     ) -> None:
-        """Фиксирует полное исполнение уровня сетки, продвигает ползунок и обновляет чек пиллинга."""
+        """Фиксирует полное исполнение уровня сетки, продвигает ползунок и обновляет спред пиллинга."""
         prev_px = 0.0
         if self.cur_grid_index is not None and 0 <= self.cur_grid_index < len(self.levels):
             prev_px = float(self.levels[self.cur_grid_index].price)
+        already_filled = float(level.filled_qty) if level.status == "PARTIALLY_FILLED" else 0.0
+        delta_qty = max(0.0, float(exec_qty) - already_filled)
         fee_usdt = abs(float(fee_amount)) if fee_asset in ("USDT", "BUSD", "USDC", "") else 0.0
         level.status = "FILLED"
         level.order_id = None
@@ -297,7 +314,9 @@ class GridPositionState:
         self.accrued_fees_usd += fee_usdt
         if is_unload:
             self.peels_count += 1
-            self.peel_realized_net_usd += float(realized_pnl_usd) - fee_usdt
+            self.peel_realized_net_usd += self.step_ping_pong_net_usd(
+                prev_px, fill_px, delta_qty, fee_usdt, fallback_rp=realized_pnl_usd
+            )
             if prev_px > 0.0 and fill_px > 0.0:
                 self.peel_move_pct_sum += abs(float(fill_px) - prev_px) / prev_px * 100.0
 
@@ -477,6 +496,7 @@ class GridPositionState:
             "peels_count": int(self.peels_count),
             "peel_realized_net_usd": round(float(self.peel_realized_net_usd), 6),
             "peel_move_pct_sum": round(float(self.peel_move_pct_sum), 6),
+            "ping_pong_pnl_v2": True,
             "entry_fee_usd": round(float(self.entry_fee_usd), 6),
             "realized_grid_pnl_usd": round(float(self.realized_grid_pnl_usd), 6),
             "accrued_fees_usd": round(float(self.accrued_fees_usd), 6),
@@ -487,6 +507,16 @@ class GridPositionState:
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "GridPositionState":
+        levels = [GridLevelState.from_dict(item) for item in raw["levels"]]
+        peels = int(raw.get("peels_count", 0))
+        peel_net = float(raw.get("peel_realized_net_usd", 0.0))
+        peel_pct_sum = float(raw.get("peel_move_pct_sum", 0.0))
+        cur_idx = int(raw["cur_grid_index"]) if raw["cur_grid_index"] is not None else None
+        unit_q = float(raw["single_level_qty"]) if raw["single_level_qty"] is not None else 0.0
+        if not raw.get("ping_pong_pnl_v2", False) and peels > 0 and peel_pct_sum > 0.0 and peel_net < 0.0:
+            ref_px = float(levels[cur_idx].price) if (cur_idx is not None and 0 <= cur_idx < len(levels)) else float(raw["entry_price"] or 0.0)
+            if ref_px > 0.0 and unit_q > 0.0:
+                peel_net = (peel_pct_sum / 100.0) * ref_px * unit_q - float(peels) * (ref_px * unit_q * 0.0004)
         return cls(
             symbol=str(raw["symbol"]).upper().strip(),
             side=raw["side"],
@@ -515,20 +545,20 @@ class GridPositionState:
             upper_price=float(raw["upper_price"]) if raw["upper_price"] is not None else None,
             stop_loss_price=float(raw["stop_loss_price"]) if raw["stop_loss_price"] is not None else None,
             anchor_index=int(raw["anchor_index"]) if raw["anchor_index"] is not None else None,
-            cur_grid_index=int(raw["cur_grid_index"]) if raw["cur_grid_index"] is not None else None,
+            cur_grid_index=cur_idx,
             single_level_qty=(
                 float(raw["single_level_qty"]) if raw["single_level_qty"] is not None else None
             ),
-            levels=[GridLevelState.from_dict(item) for item in raw["levels"]],
+            levels=levels,
             interval_qtys=[float(q) for q in raw.get("interval_qtys", [])],
             last_rebuild_ts_ms=(
                 int(raw["last_rebuild_ts_ms"]) if raw.get("last_rebuild_ts_ms") is not None else None
             ),
             rebuilds_count=int(raw.get("rebuilds_count", 0)),
             grid_fills_count=int(raw["grid_fills_count"]),
-            peels_count=int(raw.get("peels_count", 0)),
-            peel_realized_net_usd=float(raw.get("peel_realized_net_usd", 0.0)),
-            peel_move_pct_sum=float(raw.get("peel_move_pct_sum", 0.0)),
+            peels_count=peels,
+            peel_realized_net_usd=peel_net,
+            peel_move_pct_sum=peel_pct_sum,
             entry_fee_usd=float(raw.get("entry_fee_usd", 0.0)),
             realized_grid_pnl_usd=float(raw["realized_grid_pnl_usd"]),
             accrued_fees_usd=float(raw["accrued_fees_usd"]),
